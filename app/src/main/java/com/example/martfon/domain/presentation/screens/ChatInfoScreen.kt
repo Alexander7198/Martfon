@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -54,6 +55,7 @@ fun ChatInfoScreen(
     chatId: String,
     firebaseToken: String,
     onBack: () -> Unit,
+    onLeft: () -> Unit = onBack,
     viewModel: ChatInfoViewModel = viewModel()
 ) {
     LaunchedEffect(chatId, firebaseToken) {
@@ -67,6 +69,12 @@ fun ChatInfoScreen(
     val error by viewModel.error.collectAsState()
     val candidates by viewModel.candidates.collectAsState()
     val isUploading by viewModel.isUploading.collectAsState()
+    val left by viewModel.left.collectAsState()
+
+    // После успешного выхода из группы закрываем этот экран и уходим на главный.
+    LaunchedEffect(left) {
+        if (left) onLeft()
+    }
 
     val context = LocalContext.current
 
@@ -102,6 +110,7 @@ fun ChatInfoScreen(
 
     var showRename by remember { mutableStateOf(false) }
     var showAdd by remember { mutableStateOf(false) }
+    var showLeaveConfirm by remember { mutableStateOf(false) }
     var participantPendingRemove by remember { mutableStateOf<ParticipantDto?>(null) }
 
     Scaffold(
@@ -141,7 +150,8 @@ fun ChatInfoScreen(
                 onPickAvatar = { pickAvatar.launch("image/*") },
                 onRename = { showRename = true },
                 onAddParticipant = { viewModel.loadCandidates(); showAdd = true },
-                onRemoveParticipant = { participantPendingRemove = it }
+                onRemoveParticipant = { participantPendingRemove = it },
+                onLeave = { showLeaveConfirm = true }
             )
         }
     }
@@ -180,6 +190,30 @@ fun ChatInfoScreen(
             }
         )
     }
+
+    if (showLeaveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLeaveConfirm = false },
+            title = { Text("Выйти из группы?") },
+            text = {
+                Text(
+                    "Вы покинете группу «${detail?.displayTitle ?: ""}». " +
+                        "Вернуться можно будет только после повторного добавления."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLeaveConfirm = false
+                    viewModel.leaveChat()
+                }) {
+                    Text("Выйти", color = Color(0xFFD32F2F), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveConfirm = false }) { Text("Отмена") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -192,7 +226,8 @@ private fun ChatInfoContent(
     onPickAvatar: () -> Unit,
     onRename: () -> Unit,
     onAddParticipant: () -> Unit,
-    onRemoveParticipant: (ParticipantDto) -> Unit
+    onRemoveParticipant: (ParticipantDto) -> Unit,
+    onLeave: () -> Unit
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize().background(BrandPalette.Background)
@@ -274,6 +309,30 @@ private fun ChatInfoContent(
 
         errorMessage?.let { msg ->
             item { Text(msg, color = Color(0xFFD32F2F), modifier = Modifier.padding(16.dp)) }
+        }
+
+        // Красная кнопка «Выйти из группы» (только для групповых чатов).
+        if (detail.looksLikeGroup) {
+            item {
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onLeave,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Выйти из группы", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
 
         item { Spacer(Modifier.height(24.dp)) }

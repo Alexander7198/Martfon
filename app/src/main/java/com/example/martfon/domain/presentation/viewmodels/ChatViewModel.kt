@@ -3,19 +3,20 @@ package com.example.martfon.presentation.viewmodels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.martfon.data.network.api.MessageApi
+import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.data.network.dto.StatusRequest
 import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.data.network.retrofit.RetrofitInstance
 import com.example.martfon.data.repository.MessageRepository
 import com.example.martfon.domain.model.Message
+import com.example.martfon.domain.util.TimeUtils
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.*
+import java.util.UUID
 
 class ChatViewModel : ViewModel() {
     private val messageRepository = MessageRepository()
@@ -43,23 +44,82 @@ class ChatViewModel : ViewModel() {
     private val _headerAvatarUrl = MutableStateFlow<String?>(null)
     val headerAvatarUrl: StateFlow<String?> = _headerAvatarUrl.asStateFlow()
 
+    // ===== УЧАСТНИКИ ТЕКУЩЕГО ЧАТА (для меню переключения аккаунта по кнопке ⇄) =====
+    /** Список участников открытого чата (user_firebase_uid, display_name, role, avatar_url). */
+    private val _chatParticipants = MutableStateFlow<List<ParticipantDto>>(emptyList())
+    val chatParticipants: StateFlow<List<ParticipantDto>> = _chatParticipants.asStateFlow()
+
+    /** Идёт загрузка участников (для индикатора/блокировки кнопки ⇄). */
+    private val _participantsLoading = MutableStateFlow(false)
+    val participantsLoading: StateFlow<Boolean> = _participantsLoading.asStateFlow()
+
+    // ===== ПРОИЗВОДНЫЕ ДАННЫЕ ШАПКИ (относительно текущего пользователя) =====
     /**
-     * Подтягивает название и аватар чата (`GET /api/chats/<id>`) для шапки.
+     * firebase_uid собеседника в ЛИЧНОМ чате — участник, который НЕ является
+     * текущим пользователем. Считается относительно [authToken], поэтому после
+     * переключения аккаунта кнопкой ⇄ «другим» становится прежний пользователь,
+     * а статус в шапке не «залипает» на старом аккаунте.
+     */
+    private val _otherUserId = MutableStateFlow<String?>(null)
+    val otherUserId: StateFlow<String?> = _otherUserId.asStateFlow()
+
+    /** Текущий чат групповой (по данным деталей чата с сервера). */
+    private val _isGroupChat = MutableStateFlow(false)
+    val isGroupChat: StateFlow<Boolean> = _isGroupChat.asStateFlow()
+
+    /** Количество участников текущего чата (для шапки группы: «4 участника»). */
+    private val _participantCount = MutableStateFlow(0)
+    val participantCount: StateFlow<Int> = _participantCount.asStateFlow()
+
+    /**
+     * Подтягивает название и аватар чата (`GET /api/chats/<id>`) для шапки,
+     * а также список участников чата — чтобы кнопка ⇄ в шапке позволяла
+     * переключать аккаунт только между реальными участниками открытого чата.
      * Вызывается при открытии чата и при возврате с экрана информации, чтобы
      * новая аватарка группы отображалась и в шапке.
      */
-    fun loadChatHeader() {
+    fun loadChatHeader(showLoading: Boolean = true) {
         if (authToken == null) return
         viewModelScope.launch {
+            if (showLoading) _participantsLoading.value = true
             try {
                 val resp = apiService.getChatDetail("Bearer $authToken", currentChatId)
                 if (resp.isSuccessful) {
                     val d = resp.body()
-                    _headerTitle.value = d?.displayTitle
-                    _headerAvatarUrl.value = d?.avatarUrl
+                    if (d != null) {
+                        val participants = d.participants
+                        _chatParticipants.value = participants
+                        _participantCount.value = participants.size
+                        val group = d.looksLikeGroup
+                        _isGroupChat.value = group
+
+                        if (group) {
+                            // Группа: название и аватар чата; под названием шапка
+                            // покажет количество участников.
+                            _headerTitle.value = d.displayTitle
+                            _headerAvatarUrl.value = d.avatarUrl
+                            _otherUserId.value = null
+                        } else {
+                            // Личный чат: собеседник — участник, который НЕ текущий
+                            // пользователь. Определяем относительно authToken, поэтому
+                            // после переключения аккаунта «другим» становится прежний
+                            // пользователь, а не «залипший» старый собеседник.
+                            val peer = participants.firstOrNull { p ->
+                                val uid = p.firebaseUid
+                                !uid.isNullOrBlank() && uid != authToken
+                            }
+                            _otherUserId.value = peer?.firebaseUid
+                            _headerTitle.value = peer?.displayName
+                                ?: peer?.phoneNumber
+                                ?: d.displayTitle
+                            _headerAvatarUrl.value = peer?.avatarUrl ?: d.avatarUrl
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // нет сети — оставляем прежние значения
+            } finally {
+                if (showLoading) _participantsLoading.value = false
             }
         }
     }
@@ -104,6 +164,14 @@ class ChatViewModel : ViewModel() {
 
     // ===== ОСТАЛЬНОЙ КОД =====
     fun setAuthToken(token: String) {
+        // Смена текущего пользователя (кнопка ⇄): сбрасываем производные данные
+        // шапки, чтобы они пересчитались относительно нового token, а не
+        // «залипали» на прежнем пользователе.
+        if (token != authToken) {
+            _otherUserId.value = null
+            _chatParticipants.value = emptyList()
+            _participantCount.value = 0
+        }
         authToken = token
         messageRepository.setToken(token)
     }
@@ -117,17 +185,25 @@ class ChatViewModel : ViewModel() {
         if (chatId != currentChatId) {
             currentChatId = chatId
             _messages.value = emptyList()
+            // Участники и данные шапки другого чата не должны «протекать».
+            _chatParticipants.value = emptyList()
+            _participantCount.value = 0
+            _otherUserId.value = null
+            _headerTitle.value = null
+            _headerAvatarUrl.value = null
         }
 
         loadMessages()
     }
 
-    fun loadMessages() {
+    fun loadMessages(silent: Boolean = false) {
         if (authToken == null) return
 
         viewModelScope.launch {
-            _isLoading.value = true
-            _error.value = null
+            if (!silent) {
+                _isLoading.value = true
+                _error.value = null
+            }
 
             try {
                 val result = messageRepository.getMessages(currentChatId)
@@ -138,12 +214,12 @@ class ChatViewModel : ViewModel() {
                     // Пустой ответ/ошибка больше НЕ затирают экран.
                     _messages.value = mergeMessages(_messages.value, loaded)
                 }.onFailure { exception ->
-                    _error.value = exception.message ?: "Ошибка загрузки"
+                    if (!silent) _error.value = exception.message ?: "Ошибка загрузки"
                 }
             } catch (e: Exception) {
-                _error.value = e.message ?: "Ошибка загрузки"
+                if (!silent) _error.value = e.message ?: "Ошибка загрузки"
             } finally {
-                _isLoading.value = false
+                if (!silent) _isLoading.value = false
             }
         }
     }
@@ -207,11 +283,12 @@ class ChatViewModel : ViewModel() {
         }
     }
 
-    fun refreshMessages() {
-        loadMessages()
+    fun refreshMessages(silent: Boolean = false) {
+        loadMessages(silent)
     }
 
     private fun MessageRepository.MessageResponse.toDomain(): Message {
+        val isSystem = (this.type ?: "text") == "system"
         return Message(
             id = this.id ?: UUID.randomUUID().toString(),
             text = this.content ?: "",
@@ -219,22 +296,21 @@ class ChatViewModel : ViewModel() {
             timestamp = parseTimestamp(this.created_at),
             // «Моё» сообщение — то, чей отправитель совпадает с текущим
             // пользователем (его firebase_uid == токен), а не хардкод.
-            isSentByMe = this.sender_firebase_uid != null && this.sender_firebase_uid == authToken,
-            isRead = this.is_read ?: false
+            // Системные сообщения не считаем «своими» (рисуются по центру).
+            isSentByMe = !isSystem &&
+                this.sender_firebase_uid != null && this.sender_firebase_uid == authToken,
+            isRead = this.is_read ?: false,
+            isSystem = isSystem,
+            senderName = this.sender_name,
+            senderAvatarUrl = this.sender_avatar_url
         )
     }
 
     private fun parseTimestamp(dateStr: String?): Long {
-        return try {
-            if (dateStr != null) {
-                val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.getDefault())
-                format.parse(dateStr)?.time ?: System.currentTimeMillis()
-            } else {
-                System.currentTimeMillis()
-            }
-        } catch (e: Exception) {
-            System.currentTimeMillis()
-        }
+        // Реальное время отправки из БД (ISO-8601 с микросекундами и offset).
+        // Раньше SimpleDateFormat на таких строках падал → подставлялось текущее
+        // время устройства (у всех сообщений было одно и то же время).
+        return TimeUtils.parseIsoToMillis(dateStr) ?: System.currentTimeMillis()
     }
 
 

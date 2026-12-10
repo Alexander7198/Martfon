@@ -14,6 +14,9 @@ import com.example.martfon.domain.presentation.screens.ChatScreen
 import com.example.martfon.domain.presentation.screens.HomeScreen
 import com.example.martfon.ui.theme.MartfonTheme
 import androidx.compose.foundation.clickable
+import com.example.martfon.data.network.dto.DirectChatRequest
+import com.example.martfon.data.network.retrofit.RetrofitInstance
+import kotlinx.coroutines.launch
 
 
 
@@ -43,6 +46,8 @@ class MainActivity : ComponentActivity() {
                 var currentUser by remember { mutableStateOf<TestUser?>(null) }
                 var otherUser by remember { mutableStateOf<TestUser?>(null) }
                 var openedChat by remember { mutableStateOf<OpenChat?>(null) }
+                // Для открытия личного чата с участником группы (сетевой вызов).
+                val scope = rememberCoroutineScope()
 
                 // Список тестовых пользователей
                 val testUsers = listOf(
@@ -105,10 +110,30 @@ class MainActivity : ComponentActivity() {
                             otherUser = null
                             openedChat = null
                         },
-                        onSwitchUser = {
-                            val temp = currentUser
-                            currentUser = otherUser
-                            otherUser = temp
+                        onSwitchUser = { newUid ->
+                            // Переключаемся на выбранного участника чата: он становится
+                            // текущим пользователем, а его uid — токеном авторизации.
+                            // ChatScreen перезагрузит сообщения и заголовок при смене токена.
+                            val target = testUsers.firstOrNull { it.uid == newUid }
+                            currentUser = target ?: TestUser(uid = newUid, displayName = newUid)
+                        },
+                        onOpenDirectChat = { peerUid, peerTitle ->
+                            // Из шторки участников открываем личный чат с выбранным
+                            // пользователем (сервер вернёт существующий или создаст новый).
+                            scope.launch {
+                                try {
+                                    val resp = RetrofitInstance.messageApi.createDirectChat(
+                                        "Bearer ${user.uid}",
+                                        DirectChatRequest(peerUid)
+                                    )
+                                    val newChatId = resp.body()?.id
+                                    if (!newChatId.isNullOrBlank()) {
+                                        openedChat = OpenChat(newChatId, peerTitle, peerUid, false)
+                                    }
+                                } catch (_: Exception) {
+                                    // Нет сети — просто закрываем шторку.
+                                }
+                            }
                         }
                     )
 

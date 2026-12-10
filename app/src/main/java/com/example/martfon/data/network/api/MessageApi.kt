@@ -156,5 +156,12 @@ interface MessageApi {
         @Path("chatId") chatId: String,
         @Path("userId") userId: String
     ): Response<ChatDetailDto>
+
+    /** Выход из чата/группы: POST /api/chats/<id>/leave. */
+    @POST("api/chats/{chatId}/leave")
+    suspend fun leaveChat(
+        @Header("Authorization") token: String,
+        @Path("chatId") chatId: String
+    ): Response<Unit>
 }
 

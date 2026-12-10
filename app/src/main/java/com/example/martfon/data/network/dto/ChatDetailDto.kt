@@ -20,7 +20,15 @@ data class ParticipantDto(
     val phoneNumber: String? = null,
 
     @SerializedName("status")
-    val status: String? = null
+    val status: String? = null,
+
+    /** Онлайн-признак участника от сервера (с учётом таймаута heartbeat). */
+    @SerializedName("is_online")
+    val isOnline: Boolean? = null,
+
+    /** Время последнего визита (ISO-8601, UTC) — для «был(а) ...». */
+    @SerializedName("last_seen")
+    val lastSeen: String? = null
 ) {
     /** Участник является админом чата. */
     val isAdmin: Boolean get() = role == "admin"

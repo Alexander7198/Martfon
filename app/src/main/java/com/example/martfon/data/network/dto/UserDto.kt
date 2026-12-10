@@ -24,9 +24,16 @@ data class UserDto(
     @SerializedName("last_seen")
     val lastSeen: String? = null,
 
+    /** Онлайн-признак от сервера (учитывает таймаут неактивности heartbeat). */
+    @SerializedName("is_online")
+    val isOnline: Boolean? = null,
+
     @SerializedName("created_at")
     val createdAt: String? = null
-)
+) {
+    /** Онлайн: явный флаг сервера, иначе — по полю `status`. */
+    val online: Boolean get() = isOnline ?: (status == "online")
+}
 
 // Дополнительный data class для ответа от сервера
 data class StatusResponse(

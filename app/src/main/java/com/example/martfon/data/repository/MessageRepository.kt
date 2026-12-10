@@ -54,7 +54,13 @@ class MessageRepository {
         @SerializedName("created_at")
         val created_at: String?,
         @SerializedName("is_read")
-        val is_read: Boolean? = false
+        val is_read: Boolean? = false,
+        @SerializedName("type")
+        val type: String? = "text",
+        @SerializedName("sender_name")
+        val sender_name: String? = null,
+        @SerializedName("sender_avatar_url")
+        val sender_avatar_url: String? = null
     )
 
     fun setToken(token: String) {

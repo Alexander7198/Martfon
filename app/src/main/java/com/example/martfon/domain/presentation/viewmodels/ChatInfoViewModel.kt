@@ -50,6 +50,10 @@ class ChatInfoViewModel : ViewModel() {
     private val _candidates = MutableStateFlow<List<UserDto>>(emptyList())
     val candidates: StateFlow<List<UserDto>> = _candidates.asStateFlow()
 
+    /** Пользователь успешно покинул чат (для навигации назад на главный экран). */
+    private val _left = MutableStateFlow(false)
+    val left: StateFlow<Boolean> = _left.asStateFlow()
+
     fun setAuthToken(authToken: String) { token = authToken }
     fun setChatId(id: String) { chatId = id }
 
@@ -256,6 +260,37 @@ class ChatInfoViewModel : ViewModel() {
                 }
             } catch (e: Exception) {
                 _error.value = e.message ?: "Ошибка сети"
+            }
+        }
+    }
+
+    /**
+     * Выход из группы: `POST /api/chats/<id>/leave`.
+     *
+     * Сервер удаляет текущего пользователя из участников (админ при выходе
+     * передаёт права следующему участнику) и пишет системное сообщение. При
+     * успехе выставляем флаг [left] — экран информации закроется и вернёт на
+     * главный экран.
+     */
+    fun leaveChat() {
+        val t = token ?: return
+        val cid = chatId ?: return
+        viewModelScope.launch {
+            _isLoading.value = true
+            _error.value = null
+            try {
+                val resp = api.leaveChat("Bearer $t", cid)
+                if (resp.isSuccessful) {
+                    _left.value = true
+                } else {
+                    val body = try { resp.errorBody()?.string() } catch (_: Exception) { null }
+                    _error.value = "Не удалось выйти (${resp.code()})" +
+                        (if (!body.isNullOrBlank()) ": $body" else "")
+                }
+            } catch (e: Exception) {
+                _error.value = e.message ?: "Ошибка сети"
+            } finally {
+                _isLoading.value = false
             }
         }
     }
