@@ -35,6 +35,9 @@ data class MessageDto(
     @SerializedName("file_size")
     val file_size: Int? = null,
 
+    @SerializedName("mime_type")
+    val mime_type: String? = null,
+
     @SerializedName("created_at")
     val created_at: String? = null,
 
@@ -45,5 +48,29 @@ data class MessageDto(
     val is_edited: Boolean = false,
 
     @SerializedName("is_deleted")
-    val is_deleted: Boolean = false
+    val is_deleted: Boolean = false,
+
+    /** Метка времени редактирования текста/подписи (ISO-8601) — для отметки «изменено». */
+    @SerializedName("edited_at")
+    val edited_at: String? = null,
+
+    /** Агрегированные реакции сообщения (в т.ч. на фото/файлы). */
+    @SerializedName("reactions")
+    val reactions: List<ReactionDto> = emptyList()
+)
+
+/**
+ * Реакция на сообщение в ответе сервера:
+ * `{"emoji": "👍", "count": 2, "user_ids": ["uid1", "uid2"]}`.
+ * По [userIds] клиент определяет, реагировал ли он сам (для toggle).
+ */
+data class ReactionDto(
+    @SerializedName("emoji")
+    val emoji: String = "",
+
+    @SerializedName("count")
+    val count: Int = 0,
+
+    @SerializedName("user_ids")
+    val userIds: List<String> = emptyList()
 )

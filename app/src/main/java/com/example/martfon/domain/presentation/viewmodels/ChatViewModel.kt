@@ -9,13 +9,18 @@ import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.data.network.retrofit.RetrofitInstance
 import com.example.martfon.data.repository.MessageRepository
 import com.example.martfon.domain.model.Message
+import com.example.martfon.domain.model.MessageReaction
+import com.example.martfon.domain.model.toggleReaction
+import com.example.martfon.domain.util.ImageUtils
 import com.example.martfon.domain.util.TimeUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class ChatViewModel : ViewModel() {
@@ -36,6 +41,23 @@ class ChatViewModel : ViewModel() {
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
+
+    /** Идёт загрузка вложения (фото/файла) — для индикатора прогресса в поле ввода. */
+    private val _isUploadingMedia = MutableStateFlow(false)
+    val isUploadingMedia: StateFlow<Boolean> = _isUploadingMedia.asStateFlow()
+
+    /**
+     * Разовое сообщение для Snackbar/Toast (например, ошибка удаления/отправки).
+     * Отдельно от [error], чтобы ошибка действия НЕ блокировала поле ввода.
+     * После показа вызывается [consumeSnackbar].
+     */
+    private val _snackbar = MutableStateFlow<String?>(null)
+    val snackbar: StateFlow<String?> = _snackbar.asStateFlow()
+
+    /** Сбрасывает показанное сообщение Snackbar/Toast. */
+    fun consumeSnackbar() {
+        _snackbar.value = null
+    }
 
     // ===== ЗАГОЛОВОК ЧАТА (название + аватар для шапки) =====
     private val _headerTitle = MutableStateFlow<String?>(null)
@@ -283,6 +305,246 @@ class ChatViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Отправка изображения вложением в чат.
+     *
+     * Перед загрузкой картинка сжимается (≤1600px по большей стороне, JPEG q85)
+     * — аналогично загрузке аватарки группы. Если сжатие не удалось (файл не
+     * является картинкой), отправляем исходные байты как есть. [caption] —
+     * необязательная подпись из поля ввода.
+     */
+    fun sendImage(bytes: ByteArray, fileName: String, mimeType: String, caption: String) {
+        if (authToken == null || bytes.isEmpty()) return
+
+        viewModelScope.launch {
+            _isUploadingMedia.value = true
+            _error.value = null
+            try {
+                val compressed = withContext(Dispatchers.Default) {
+                    ImageUtils.downscaleToJpeg(
+                        bytes,
+                        maxSize = ImageUtils.DEFAULT_MAX_SIZE,
+                        quality = ImageUtils.DEFAULT_QUALITY
+                    )
+                }
+                val uploadBytes = compressed ?: bytes
+                val uploadMime = if (compressed != null) "image/jpeg" else mimeType
+                val uploadName = if (compressed != null) {
+                    fileName.substringBeforeLast('.', "photo") + ".jpg"
+                } else {
+                    fileName
+                }
+
+                val result = messageRepository.sendMedia(
+                    currentChatId,
+                    uploadBytes,
+                    uploadName,
+                    uploadMime,
+                    caption.trim().ifBlank { null }
+                )
+                result.onSuccess { loadMessages() }
+                    .onFailure { _error.value = it.message ?: "Ошибка отправки фото" }
+            } catch (e: Exception) {
+                _error.value = e.message ?: "Ошибка отправки фото"
+            } finally {
+                _isUploadingMedia.value = false
+            }
+        }
+    }
+
+    /**
+     * Отправка документа (файла) вложением: передаются оригинальные байты,
+     * имя файла и его размер берёт сервер из содержимого.
+     */
+    fun sendDocument(bytes: ByteArray, fileName: String, mimeType: String, caption: String) {
+        if (authToken == null || bytes.isEmpty()) return
+
+        viewModelScope.launch {
+            _isUploadingMedia.value = true
+            _error.value = null
+            try {
+                val result = messageRepository.sendMedia(
+                    currentChatId,
+                    bytes,
+                    fileName,
+                    mimeType,
+                    caption.trim().ifBlank { null }
+                )
+                result.onSuccess { loadMessages() }
+                    .onFailure { _error.value = it.message ?: "Ошибка отправки файла" }
+            } catch (e: Exception) {
+                _error.value = e.message ?: "Ошибка отправки файла"
+            } finally {
+                _isUploadingMedia.value = false
+            }
+        }
+    }
+
+    /**
+     * Отправка голосового сообщения (`type = "voice"`): `POST /api/chats/<id>/media`
+     * с файлом `.m4a` (AAC) и полем `duration_sec`. Сетевой вызов в try/catch —
+     * ошибки показываются в Snackbar и не роняют приложение.
+     */
+    fun sendVoice(bytes: ByteArray, fileName: String, mimeType: String, durationSec: Int) {
+        if (authToken == null || bytes.isEmpty()) return
+        viewModelScope.launch {
+            _isUploadingMedia.value = true
+            _error.value = null
+            try {
+                val result = messageRepository.sendMedia(
+                    currentChatId,
+                    bytes,
+                    fileName,
+                    mimeType,
+                    null,
+                    type = "voice",
+                    durationSec = durationSec
+                )
+                result.onSuccess { loadMessages() }
+                    .onFailure { _snackbar.value = it.message ?: "Ошибка отправки голосового" }
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "Ошибка отправки голосового"
+            } finally {
+                _isUploadingMedia.value = false
+            }
+        }
+    }
+
+    /**
+     * Отправка видеосообщения-кружочка (`type = "video_note"`):
+     * `POST /api/chats/<id>/media` с файлом `.mp4` и полем `duration_sec`.
+     */
+    fun sendVideoNote(bytes: ByteArray, fileName: String, mimeType: String, durationSec: Int) {
+        if (authToken == null || bytes.isEmpty()) return
+        viewModelScope.launch {
+            _isUploadingMedia.value = true
+            _error.value = null
+            try {
+                val result = messageRepository.sendMedia(
+                    currentChatId,
+                    bytes,
+                    fileName,
+                    mimeType,
+                    null,
+                    type = "video_note",
+                    durationSec = durationSec
+                )
+                result.onSuccess { loadMessages() }
+                    .onFailure { _snackbar.value = it.message ?: "Ошибка отправки видео" }
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "Ошибка отправки видео"
+            } finally {
+                _isUploadingMedia.value = false
+            }
+        }
+    }
+
+    /** Очищает поле ввода (после вложения с подписью). */
+    fun clearMessageText() {
+        _newMessageText.value = ""
+    }
+
+    // ===== ДЕЙСТВИЯ НАД СООБЩЕНИЕМ: РЕДАКТИРОВАНИЕ, РЕАКЦИИ, УДАЛЕНИЕ =====
+
+    /**
+     * Редактирование текста сообщения или подписи к фото/файлу.
+     * После успеха перезагружает сообщения, чтобы появилась отметка «изменено».
+     * Сетевой вызов обёрнут в try/catch и выполняется вне главного потока —
+     * любая ошибка показывается в Snackbar и НЕ роняет приложение.
+     */
+    fun editMessage(messageId: String, newText: String) {
+        if (authToken == null || messageId.isBlank()) return
+        viewModelScope.launch {
+            try {
+                messageRepository.editMessage(messageId, newText)
+                    .onSuccess { loadMessages(silent = true) }
+                    .onFailure { _snackbar.value = it.message ?: "Ошибка редактирования" }
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "Ошибка редактирования"
+            }
+        }
+    }
+
+    /**
+     * Удаление сообщения/файла/голосового/видео-кружочка.
+     * [scope] = "all" — удалить у всех, "others" — скрыть у собеседника.
+     *
+     * ВАЖНО (исправление краша): сетевой вызов упакован в `Result` и дополнительно
+     * обёрнут в try/catch, поэтому НИКАКАЯ HTTP-ошибка (404/403/500, отсутствие
+     * сети) больше не приводит к `FATAL EXCEPTION`. Если сервер вернул 404 —
+     * считаем сообщение уже удалённым: убираем его из ленты и обновляем список,
+     * не показывая ошибку. При прочих ошибках показываем Snackbar без краша.
+     */
+    fun deleteMessage(messageId: String, scope: String) {
+        if (authToken == null || messageId.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    messageRepository.deleteMessage(messageId, scope)
+                }
+                result.onSuccess {
+                    removeMessageLocally(messageId)
+                    loadMessages(silent = true)
+                }.onFailure { e ->
+                    if (isNotFoundError(e)) {
+                        // Сообщение уже удалено на сервере (или id устарел) —
+                        // тихо убираем его из ленты, ошибку не показываем.
+                        removeMessageLocally(messageId)
+                        loadMessages(silent = true)
+                    } else {
+                        _snackbar.value = "Не удалось удалить сообщение"
+                    }
+                }
+            } catch (e: Exception) {
+                if (isNotFoundError(e)) {
+                    removeMessageLocally(messageId)
+                    loadMessages(silent = true)
+                } else {
+                    _snackbar.value = "Не удалось удалить сообщение"
+                }
+            }
+        }
+    }
+
+    /** Убирает сообщение из локального списка UI (сразу, без ожидания сети). */
+    private fun removeMessageLocally(messageId: String) {
+        _messages.value = _messages.value.filterNot { it.id == messageId }
+    }
+
+    /** Похожа ли ошибка на «сообщение не найдено» (HTTP 404). */
+    private fun isNotFoundError(e: Throwable): Boolean {
+        val msg = e.message ?: return false
+        return msg.contains("404") || msg.contains("not found", ignoreCase = true)
+    }
+
+    /**
+     * Поставить/снять реакцию на сообщение (toggle). Локально применяем сразу
+     * (оптимистично), затем подтверждаем ответом сервера. Сетевой вызов обёрнут
+     * в try/catch — ошибки показываются в Snackbar, не роняя приложение.
+     */
+    fun toggleReaction(messageId: String, emoji: String) {
+        val uid = authToken ?: return
+        if (messageId.isBlank() || emoji.isBlank()) return
+        // Оптимистичное локальное обновление реакции.
+        _messages.value = _messages.value.map { m ->
+            if (m.id == messageId) m.copy(reactions = m.reactions.toggleReaction(emoji, uid))
+            else m
+        }
+        viewModelScope.launch {
+            try {
+                messageRepository.toggleReaction(messageId, emoji)
+                    .onSuccess { loadMessages(silent = true) }
+                    .onFailure {
+                        _snackbar.value = it.message ?: "Ошибка реакции"
+                        loadMessages(silent = true)
+                    }
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "Ошибка реакции"
+                loadMessages(silent = true)
+            }
+        }
+    }
+
     fun refreshMessages(silent: Boolean = false) {
         loadMessages(silent)
     }
@@ -302,7 +564,24 @@ class ChatViewModel : ViewModel() {
             isRead = this.is_read ?: false,
             isSystem = isSystem,
             senderName = this.sender_name,
-            senderAvatarUrl = this.sender_avatar_url
+            senderAvatarUrl = this.sender_avatar_url,
+            type = this.type ?: "text",
+            mediaUrl = this.media_url,
+            fileName = this.file_name,
+            fileSize = this.file_size,
+            mimeType = this.mime_type,
+            durationSec = this.duration_sec,
+            isEdited = this.is_edited ?: false,
+            // Агрегированные реакции (пустой список, если их нет).
+            reactions = (this.reactions ?: emptyList())
+                .map { r ->
+                    MessageReaction(
+                        emoji = r.emoji ?: "",
+                        count = r.count ?: 0,
+                        userIds = r.user_ids ?: emptyList()
+                    )
+                }
+                .filter { it.emoji.isNotBlank() }
         )
     }
 

@@ -103,6 +103,14 @@ dependencies {
     // DataStore для хранения токена
     implementation("androidx.datastore:datastore-preferences:1.0.0")
 
+    // CameraX — запись видеосообщений-кружочков (PreviewView + VideoCapture/Recorder).
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    // LocalLifecycleOwner для привязки CameraX к жизненному циклу Compose-экрана.
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.0")
+
     // Тесты: JVM-юнит-тесты (app/src/test) и инструментальные (app/src/androidTest)
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")

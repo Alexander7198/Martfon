@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Вложения чата сохраняются во внутренний кэш (cacheDir/shared) и открываются
+         системным приложением через ACTION_VIEW + FileProvider. -->
+    <cache-path name="shared" path="shared/" />
+</paths>
