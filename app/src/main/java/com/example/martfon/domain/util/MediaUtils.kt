@@ -23,6 +23,9 @@ import java.util.concurrent.TimeUnit
 object MediaUtils {
     private const val TAG = "ChatMedia"
 
+    /** Тег для подробного лога скачивания/воспроизведения видео-кружочков. */
+    private const val TAG_VIDEO = "VideoNote"
+
     /** Суффикс authority FileProvider (см. `AndroidManifest.xml`). */
     const val FILE_PROVIDER_SUFFIX = ".fileprovider"
 
@@ -88,14 +91,32 @@ object MediaUtils {
      * через [ApiConfig.resolveMedia].
      */
     fun downloadBytes(token: String, relativeUrl: String): ByteArray? {
-        val url = ApiConfig.resolveMedia(relativeUrl) ?: return null
+        // ОБЯЗАТЕЛЬНО достраиваем относительный путь (`/api/media/...`) до
+        // полного URL бэкенда. Без этого OkHttp не может выполнить запрос.
+        val url = ApiConfig.resolveMedia(relativeUrl)
+        if (url == null) {
+            Log.d(TAG_VIDEO, "downloadBytes: пустой media_url (relativeUrl='$relativeUrl')")
+            return null
+        }
+        Log.d(TAG_VIDEO, "downloadBytes: полный URL=$url (relativeUrl='$relativeUrl')")
         val request = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $token")
             .build()
-        return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            response.body?.bytes()
+        // Никогда не бросаем наружу SocketTimeoutException/IOException: при любой
+        // сетевой ошибке (медленный прокси `/api/media/...`, обрыв) возвращаем
+        // `null`, а вызывающий код показывает «Не удалось загрузить»/повтор.
+        return try {
+            client.newCall(request).execute().use { response ->
+                Log.d(TAG_VIDEO, "downloadBytes: HTTP ${response.code} ($url)")
+                if (!response.isSuccessful) return null
+                val bytes = response.body?.bytes()
+                Log.d(TAG_VIDEO, "downloadBytes: получено ${bytes?.size ?: 0} байт ($url)")
+                bytes
+            }
+        } catch (e: Exception) {
+            Log.e(TAG_VIDEO, "downloadBytes: ошибка ($url): ${e.javaClass.simpleName}", e)
+            null
         }
     }
 
@@ -105,7 +126,9 @@ object MediaUtils {
      * голосовых сообщений и видео-кружочков (MediaPlayer/VideoView не умеют
      * ходить за файлом с заголовком Authorization).
      *
-     * Возвращает [File] или `null` при ошибке.
+     * Возвращает [File] или `null` при ошибке. Никогда не бросает исключение:
+     * при сетевом сбое недокачанный временный файл удаляется, а вызывающий код
+     * показывает «Не удалось загрузить» и может повторить попытку.
      */
     fun downloadToCache(
         context: Context,
@@ -113,17 +136,107 @@ object MediaUtils {
         relativeUrl: String,
         fileName: String
     ): File? {
-        val bytes = downloadBytes(token, relativeUrl) ?: return null
+        val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+        val file = File(dir, fileName)
+        // Мгновенный кэш: валидная копия уже есть (например, сразу после записи
+        // у отправителя) — отдаём её без обращения к сети (0 сек).
+        if (isUsableMediaFile(file)) {
+            Log.d(TAG_VIDEO, "downloadToCache: cache HIT ${file.absolutePath} (${file.length()} байт)")
+            return file
+        }
+        Log.d(TAG_VIDEO, "downloadToCache: cache MISS — качаем url='$relativeUrl' fileName='$fileName'")
+        val bytes = downloadBytes(token, relativeUrl) ?: run {
+            Log.w(TAG_VIDEO, "downloadToCache: downloadBytes вернул null (url='$relativeUrl')")
+            return null
+        }
+        if (bytes.isEmpty()) {
+            Log.w(TAG_VIDEO, "downloadToCache: пустой ответ (0 байт) url='$relativeUrl'")
+            return null
+        }
+        // Пишем сначала во временный файл, а затем атомарно переименовываем:
+        // недокачанный/пустой файл НЕ подменяет валидный кэш и не «ломает»
+        // MediaPlayer (иначе `MediaPlayerNative error (1, -2147483648)`).
+        val tmp = File(dir, "$fileName.part")
         return try {
-            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
-            val file = File(dir, fileName)
-            file.writeBytes(bytes)
-            file
+            tmp.writeBytes(bytes)
+            if (tmp.length() <= 0L) {
+                Log.w(TAG_VIDEO, "downloadToCache: временный файл пуст (${tmp.absolutePath})")
+                runCatching { tmp.delete() }
+                return null
+            }
+            if (file.exists()) runCatching { file.delete() }
+            if (!tmp.renameTo(file)) {
+                // Переименование не удалось — пишем напрямую и убираем tmp.
+                file.writeBytes(bytes)
+                runCatching { tmp.delete() }
+            }
+            val result = file.takeIf { isUsableMediaFile(it) }
+            if (result != null) {
+                Log.d(
+                    TAG_VIDEO,
+                    "downloadToCache: OK ${result.absolutePath} размер=${result.length()} байт"
+                )
+            } else {
+                Log.w(TAG_VIDEO, "downloadToCache: файл непригоден (${file.absolutePath})")
+            }
+            result
         } catch (e: Exception) {
-            Log.e(TAG, "Не удалось сохранить вложение в кэш ($fileName)", e)
+            Log.e(TAG_VIDEO, "downloadToCache: ошибка сохранения ($fileName)", e)
+            // Удаляем недокачанный временный файл, чтобы следующая попытка качала заново.
+            runCatching { tmp.delete() }
             null
         }
     }
+
+    /**
+     * Кладёт УЖЕ готовый локальный файл (только что записанный кружочек или
+     * голосовое) во внутренний кэш `cacheDir/shared/<fileName>` — по тому же
+     * имени, что вернёт сервер в `file_name`. За счёт этого у отправителя
+     * вложение открывается мгновенно (0 сек), без повторной загрузки с сервера.
+     *
+     * Возвращает закэшированный [File] или `null`.
+     */
+    fun cacheLocalFile(context: Context, fileName: String, sourceFile: File?): File? {
+        if (sourceFile == null || !isUsableMediaFile(sourceFile) || fileName.isBlank()) {
+            Log.w(TAG_VIDEO, "cacheLocalFile: источник непригоден (fileName='$fileName')")
+            return null
+        }
+        return try {
+            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, fileName)
+            // Копируем через временный файл и переименовываем — атомарно.
+            val tmp = File(dir, "$fileName.part")
+            sourceFile.inputStream().use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (file.exists()) runCatching { file.delete() }
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(sourceFile.readBytes())
+                runCatching { tmp.delete() }
+            }
+            val result = file.takeIf { isUsableMediaFile(it) }
+            Log.d(
+                TAG_VIDEO,
+                "cacheLocalFile: ${if (result != null) "OK" else "FAIL"} ${file.absolutePath} " +
+                    "размер=${result?.length() ?: -1} байт"
+            )
+            result
+        } catch (e: Exception) {
+            Log.e(TAG_VIDEO, "cacheLocalFile: ошибка ($fileName)", e)
+            null
+        }
+    }
+
+    /**
+     * Пригоден ли файл медиа для передачи в системный `MediaPlayer`/`VideoView`:
+     * существует и не пуст. Пустой или битый файл приводил к
+     * `MediaPlayerNative error (1, -2147483648)`, поэтому перед воспроизведением
+     * такой файл удаляют из кэша и перекачивают заново.
+     *
+     * Чистая функция от [File] — проверяется JVM-юнит-тестами на временных файлах.
+     */
+    fun isUsableMediaFile(file: File?): Boolean =
+        file != null && file.exists() && file.length() > 0L
 
     /**
      * Сохраняет байты в `cacheDir/shared` и открывает системным `ACTION_VIEW`

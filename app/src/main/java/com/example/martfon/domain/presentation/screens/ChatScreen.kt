@@ -27,6 +27,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -100,8 +102,6 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.scale
@@ -238,6 +238,9 @@ fun ChatScreen(
     var isRecording by remember { mutableStateOf(false) }
     var recordElapsedMs by remember { mutableStateOf(0L) }
     var recordStartedAt by remember { mutableStateOf(0L) }
+    // Идёт финализация/отправка видео-кружочка: ждём готовый MP4 (moov) и
+    // показываем индикатор отправки, не блокируя UI-поток.
+    var isSendingVideo by remember { mutableStateOf(false) }
 
     // Рекордеры создаются один раз на время жизни экрана.
     val audioRecorder = remember { AudioRecorder(context.applicationContext) }
@@ -294,6 +297,10 @@ fun ChatScreen(
                                 runCatching { file.delete() }
                                 Toast.makeText(context, "Не удалось прочитать запись", Toast.LENGTH_SHORT).show()
                             } else {
+                                // Мгновенный кэш отправителя: кладём локальную
+                                // запись под тем же именем, что вернёт сервер в
+                                // `file_name`, — голосовое откроется за 0 сек.
+                                MediaUtils.cacheLocalFile(context, file.name, file)
                                 viewModel.sendVoice(
                                     bytes, file.name,
                                     MediaUtils.VOICE_MIME, maxOf(seconds, 1)
@@ -306,20 +313,50 @@ fun ChatScreen(
                     if (!send) {
                         videoRecorder.cancel()
                     } else {
-                        val res = videoRecorder.stop()
-                        if (res == null) {
-                            Toast.makeText(context, "Запись слишком короткая", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val (file, seconds) = res
-                            val bytes = runCatching { file.readBytes() }.getOrNull()
-                            if (bytes == null || bytes.isEmpty()) {
-                                runCatching { file.delete() }
-                                Toast.makeText(context, "Не удалось прочитать запись", Toast.LENGTH_SHORT).show()
-                            } else {
-                                viewModel.sendVideoNote(
-                                    bytes, file.name,
-                                    MediaUtils.VIDEO_NOTE_MIME, maxOf(seconds, 1)
-                                )
+                        // Финализация MP4 (дописывание атома `moov`) и чтение
+                        // файла выполняются асинхронно (stop() — suspend), чтобы
+                        // не блокировать UI-поток. Пока идёт финализация/загрузка,
+                        // показываем индикатор отправки.
+                        isSendingVideo = true
+                        coroutineScope.launch {
+                            try {
+                                val file = videoRecorder.stop()
+                                val seconds = videoRecorder.lastDurationSeconds
+                                if (file == null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Не удалось сохранить видео (code=${videoRecorder.lastStopError ?: "unknown"})",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    val bytes = runCatching { file.readBytes() }.getOrNull()
+                                    if (bytes == null || bytes.isEmpty()) {
+                                        runCatching { file.delete() }
+                                        Toast.makeText(
+                                            context,
+                                            "Не удалось прочитать запись",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        // Мгновенный кэш отправителя: кладём локальный
+                                        // файл под тем же именем, что вернёт сервер в
+                                        // `file_name`, — кружочек откроется за 0 сек.
+                                        MediaUtils.cacheLocalFile(context, file.name, file)
+                                        viewModel.sendVideoNote(
+                                            bytes, file.name,
+                                            MediaUtils.VIDEO_NOTE_MIME, maxOf(seconds, 1)
+                                        )
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                Log.e("ChatScreen", "Ошибка отправки видео-кружочка", e)
+                                Toast.makeText(
+                                    context,
+                                    "Не удалось завершить запись",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } finally {
+                                isSendingVideo = false
                             }
                         }
                     }
@@ -714,7 +751,7 @@ fun ChatScreen(
                 onPickImage = { pickImage.launch("image/*") },
                 onPickFile = { pickFile.launch("*/*") },
                 isEnabled = !isLoading && error == null && firebaseToken.isNotEmpty(),
-                isUploading = isUploadingMedia,
+                isUploading = isUploadingMedia || isSendingVideo,
                 recordMode = recordMode,
                 isRecordingVoice = isRecording && recordMode == RecordMode.Voice,
                 recordElapsedMs = recordElapsedMs,
@@ -1244,12 +1281,13 @@ private fun MessageMetaCapsule(
     timeText: String,
     isSentByMe: Boolean,
     isRead: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    backgroundAlpha: Float = 0.55f
 ) {
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color.Black.copy(alpha = backgroundAlpha))
             .padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2135,6 +2173,10 @@ private fun VoiceMessageBubble(
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
     var cachedFile by remember { mutableStateOf<File?>(null) }
+    // Идёт скачивание файла с бэкенда (показываем спиннер вместо кнопки Play).
+    var isLoading by remember { mutableStateOf(false) }
+    // Загрузка/воспроизведение не удались — показываем плашку «Не удалось загрузить».
+    var loadFailed by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -2143,36 +2185,63 @@ private fun VoiceMessageBubble(
         }
     }
 
+    // Готовим воспроизводимый файл: используем валидный кэш, иначе (нет файла /
+    // пустой / битый) удаляем его и качаем заново. Любая ошибка → file = null,
+    // БЕЗ необработанного исключения (иначе падало на SocketTimeoutException).
     val togglePlay: () -> Unit = {
         val current = player
         if (current != null && isPlaying) {
             runCatching { current.pause() }
             isPlaying = false
+        } else if (isLoading) {
+            // Уже качаем — повторный тап игнорируем.
+            Unit
         } else {
             scope.launch {
-                if (cachedFile == null) {
-                    cachedFile = withContext(Dispatchers.IO) {
-                        MediaUtils.downloadToCache(
-                            context, token, message.mediaUrl.orEmpty(),
-                            message.fileName ?: "voice.m4a"
-                        )
+                isLoading = true
+                loadFailed = false
+                try {
+                    var file = cachedFile?.takeIf { MediaUtils.isUsableMediaFile(it) }
+                    if (file == null) {
+                        // Пустой/битый кэш убираем, чтобы не «ломать» MediaPlayer.
+                        cachedFile?.let { runCatching { it.delete() } }
+                        cachedFile = null
+                        file = withContext(Dispatchers.IO) {
+                            MediaUtils.downloadToCache(
+                                context, token, message.mediaUrl.orEmpty(),
+                                message.fileName ?: "voice.m4a"
+                            )
+                        }?.takeIf { MediaUtils.isUsableMediaFile(it) }
+                        cachedFile = file
                     }
-                }
-                val file = cachedFile
-                if (file == null) {
-                    Toast.makeText(context, "Не удалось загрузить голосовое", Toast.LENGTH_SHORT).show()
-                } else {
-                    try {
+
+                    if (file == null) {
+                        loadFailed = true
+                        Toast.makeText(context, "Не удалось загрузить голосовое", Toast.LENGTH_SHORT).show()
+                    } else {
                         val mp = player ?: MediaPlayer().also { player = it }
                         mp.reset()
                         mp.setDataSource(file.absolutePath)
                         mp.setOnCompletionListener { isPlaying = false }
+                        // Ошибка кодека/потока: перехватываем (return true), чтобы
+                        // система не роняла приложение, и сбрасываем состояние.
+                        mp.setOnErrorListener { _, _, _ ->
+                            isPlaying = false
+                            runCatching { player?.reset() }
+                            true
+                        }
                         mp.prepare()
                         mp.start()
                         isPlaying = true
-                    } catch (e: Exception) {
-                        isPlaying = false
                     }
+                } catch (e: Exception) {
+                    // Любой сбой (сеть/подготовка плеера) — сбрасываем состояние.
+                    Log.e("ChatScreen", "Ошибка воспроизведения голосового", e)
+                    isPlaying = false
+                    loadFailed = true
+                    runCatching { player?.reset() }
+                } finally {
+                    isLoading = false
                 }
             }
         }
@@ -2200,12 +2269,21 @@ private fun VoiceMessageBubble(
                 .background(MaterialTheme.colorScheme.primary),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
-                tint = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.size(22.dp)
-            )
+            if (isLoading) {
+                // Идёт скачивание — вместо иконки Play крутится индикатор.
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
         }
         Spacer(modifier = Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -2248,10 +2326,22 @@ private fun VoiceMessageBubble(
                     )
                 }
             }
+            // Плашка ошибки/повтора: тап по пузырю повторит загрузку.
+            if (loadFailed) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Не удалось загрузить",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
     }
 }
 
+
+/** Тег логов загрузки/воспроизведения видео-кружочков (см. `adb logcat -s VideoNote`). */
+private const val TAG_VIDEO_NOTE = "VideoNote"
 
 /**
  * Видеосообщение-кружочек: круглый плеер ([CircleShape], ~210.dp) без широких
@@ -2272,6 +2362,10 @@ private fun VideoNoteBubble(
     var cachedFile by remember { mutableStateOf<File?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
     var muted by remember { mutableStateOf(false) }
+    // Идёт скачивание/подготовка файла (показываем спиннер поверх чёрного круга).
+    var isLoading by remember { mutableStateOf(false) }
+    // Загрузка/воспроизведение не удались — плашка «Не удалось загрузить».
+    var loadFailed by remember { mutableStateOf(false) }
     val mediaPlayer = remember { mutableStateOf<MediaPlayer?>(null) }
 
     DisposableEffect(Unit) {
@@ -2281,22 +2375,72 @@ private fun VideoNoteBubble(
         }
     }
 
+    // Скачивает видео-кружочек в кэш (одна попытка за раз). Никогда не бросает
+    // исключение: при любой сетевой ошибке или пустом/битом файле ставит
+    // loadFailed и позволяет повторить по тапу. `isLoading` ВСЕГДА сбрасывается
+    // в finally, поэтому спиннер не может «зависнуть» навсегда.
     val loadFile: () -> Unit = {
-        scope.launch {
-            if (cachedFile == null) {
-                cachedFile = withContext(Dispatchers.IO) {
-                    MediaUtils.downloadToCache(
-                        context, token, message.mediaUrl.orEmpty(),
-                        message.fileName ?: "video_note.mp4"
-                    )
+        if (isLoading) {
+            Log.d(TAG_VIDEO_NOTE, "loadFile: уже качается, повторный запуск пропущен")
+        } else {
+            scope.launch {
+                isLoading = true
+                loadFailed = false
+                val url = message.mediaUrl.orEmpty()
+                Log.d(
+                    TAG_VIDEO_NOTE,
+                    "loadFile START: id=${message.id} mediaUrl='$url' file='${message.fileName}'"
+                )
+                try {
+                    val downloaded = withContext(Dispatchers.IO) {
+                        MediaUtils.downloadToCache(
+                            context, token, url,
+                            message.fileName ?: "video_note.mp4"
+                        )
+                    }
+                    val file = downloaded?.takeIf { MediaUtils.isUsableMediaFile(it) }
+                    cachedFile = file
+                    if (file == null) {
+                        loadFailed = true
+                        Log.w(TAG_VIDEO_NOTE, "loadFile FAILED: файл не скачан (url='$url')")
+                        Toast.makeText(context, "Не удалось загрузить видео", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Log.d(
+                            TAG_VIDEO_NOTE,
+                            "loadFile OK: ${file.absolutePath} размер=${file.length()} байт"
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG_VIDEO_NOTE, "loadFile EXCEPTION (url='$url')", e)
+                    loadFailed = true
+                    Toast.makeText(context, "Не удалось загрузить видео", Toast.LENGTH_SHORT).show()
+                } finally {
+                    // Гарантированно гасим спиннер — иначе он остаётся «вечным».
+                    isLoading = false
+                    Log.d(TAG_VIDEO_NOTE, "loadFile DONE: isLoading=false (url='$url')")
                 }
-            }
-            if (cachedFile == null) {
-                Toast.makeText(context, "Не удалось загрузить видео", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
+    // Автозагрузка: как только кружочек появился в ленте — сразу качаем файл,
+    // чтобы не требовать тапа и не держать спиннер. Повторно грузим, только
+    // если файла в кэше ещё нет (или предыдущая попытка не удалась).
+    LaunchedEffect(message.id, message.mediaUrl) {
+        Log.d(
+            TAG_VIDEO_NOTE,
+            "LaunchedEffect: кружочек появился id=${message.id} url='${message.mediaUrl}'"
+        )
+        if (cachedFile == null) {
+            loadFile()
+        }
+    }
+
+    // Круг-плеер + бейджи в отдельном Column: бейджи длительности/времени
+    // вынесены ВНЕ `clip(CircleShape)` (под круг), иначе их срезает край круга.
+    Column(
+        horizontalAlignment = if (message.isSentByMe) Alignment.End else Alignment.Start
+    ) {
     Box(
         modifier = Modifier
             .size(210.dp)
@@ -2307,11 +2451,11 @@ private fun VideoNoteBubble(
                     val mp = mediaPlayer.value
                     when {
                         mp != null && isPlaying -> {
-                            mp.pause()
+                            runCatching { mp.pause() }
                             isPlaying = false
                         }
                         mp != null -> {
-                            mp.start()
+                            runCatching { mp.start() }
                             isPlaying = true
                         }
                         else -> loadFile()
@@ -2321,7 +2465,9 @@ private fun VideoNoteBubble(
             ),
         contentAlignment = Alignment.Center
     ) {
-        val file = cachedFile
+        // В плеер отдаём ТОЛЬКО существующий непустой файл, иначе показываем
+        // кнопку Play (и при ошибке — плашку «повторить»).
+        val file = cachedFile?.takeIf { MediaUtils.isUsableMediaFile(it) }
         if (file != null) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -2334,19 +2480,79 @@ private fun VideoNoteBubble(
                                 if (muted) 0f else 1f,
                                 if (muted) 0f else 1f
                             )
-                            start()
-                            isPlaying = true
+                            // До нажатия Play показываем ПЕРВЫЙ КАДР (превью) через
+                            // seekTo(1) — чтобы кружочек не оставался чёрным квадратом.
+                            runCatching { mp.seekTo(1) }
+                            isPlaying = false
+                            // CenterCrop: масштабируем видео, чтобы оно заполняло круг
+                            // без чёрных полос по бокам. Масштаб применяем после раскладки
+                            // View (post), т.к. в onPrepared width/height могут быть 0.
+                            post {
+                                val vw = width.toFloat().coerceAtLeast(1f)
+                                val vh = height.toFloat().coerceAtLeast(1f)
+                                val videoRatio = if (mp.videoHeight > 0) {
+                                    mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
+                                } else {
+                                    1f
+                                }
+                                val scaleXc = (vh * videoRatio) / vw
+                                val scaleYc = (vw / videoRatio) / vh
+                                val s = maxOf(scaleXc, scaleYc).coerceAtLeast(1f)
+                                scaleX = s
+                                scaleY = s
+                            }
+                            Log.d(
+                                TAG_VIDEO_NOTE,
+                                "onPrepared: первый кадр превью ${file.name} (${file.length()} байт)"
+                            )
+                        }
+                        // Ошибка кодека/потока/битого файла: перехватываем (return
+                        // true), чтобы система не роняла приложение; убираем
+                        // повреждённый кэш и показываем «Не удалось загрузить».
+                        setOnErrorListener { _, what, extra ->
+                            Log.w(
+                                TAG_VIDEO_NOTE,
+                                "onError: what=$what extra=$extra — сбрасываю плеер и кэш"
+                            )
+                            isPlaying = false
+                            runCatching { mediaPlayer.value?.release() }
+                            mediaPlayer.value = null
+                            cachedFile?.let { f -> runCatching { f.delete() } }
+                            cachedFile = null
+                            loadFailed = true
+                            true
                         }
                         setVideoPath(file.absolutePath)
                     }
                 }
             )
         } else {
-            Icon(
-                imageVector = Icons.Default.PlayArrow,
-                contentDescription = "Видеосообщение",
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier.size(56.dp)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Видеосообщение",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(56.dp)
+                )
+                // Плашка ошибки/повтора: тап по кружку повторит загрузку.
+                if (loadFailed) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Не удалось загрузить",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+
+        // Индикатор загрузки поверх чёрного круга.
+        if (isLoading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(48.dp),
+                strokeWidth = 3.dp,
+                color = Color.White
             )
         }
 
@@ -2365,36 +2571,45 @@ private fun VideoNoteBubble(
                     .size(34.dp)
             ) {
                 Icon(
-                    imageVector = if (muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                    imageVector = if (muted) Icons.AutoMirrored.Filled.VolumeOff
+                    else Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = if (muted) "Включить звук" else "Выключить звук",
                     tint = Color.White
                 )
             }
         }
 
-        // Бейдж длительности — левый нижний угол.
+    }   // <- закрывается Box (круг)
+
+    // Бейджи ВНЕ `clip(CircleShape)` — размещены ПОД кругом, край круга их
+    // больше не срезает.
+    Row(
+        modifier = Modifier
+            .width(210.dp)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Длительность ролика — контрастная тёмная капсула.
         Text(
             text = MediaUtils.formatDuration(message.durationSec),
             style = MaterialTheme.typography.labelSmall,
             color = Color.White,
+            fontWeight = FontWeight.SemiBold,
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 6.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.Black.copy(alpha = 0.72f))
+                .padding(horizontal = 7.dp, vertical = 2.dp)
         )
-
-        // Капсула времени/галочек — правый нижний угол.
+        // Время сообщения и галочки прочтения — такая же капсула.
         MessageMetaCapsule(
             timeText = timeText,
             isSentByMe = message.isSentByMe,
             isRead = message.isRead,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(10.dp)
+            backgroundAlpha = 0.72f
         )
     }
+    }   // <- закрывается Column
 }
 
 
@@ -2738,8 +2953,9 @@ private fun VideoNoteRecordingOverlay(
                     )
                     // Круговая шкала времени (до 01:00).
                     CircularProgressIndicator(
-                        progress = (seconds.toFloat() / MediaUtils.MAX_RECORDING_SECONDS)
-                            .coerceIn(0f, 1f),
+                        progress = {
+                            (seconds.toFloat() / MediaUtils.MAX_RECORDING_SECONDS).coerceIn(0f, 1f)
+                        },
                         modifier = Modifier.fillMaxSize(),
                         strokeWidth = 4.dp,
                         color = Color.Red,
