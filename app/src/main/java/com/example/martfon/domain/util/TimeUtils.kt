@@ -1,6 +1,7 @@
 package com.example.martfon.domain.util
 
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneId
@@ -82,5 +83,32 @@ object TimeUtils {
                 "был(а) вчера в ${seen.format(clockFormatter)}"
             else -> "был(а) ${seen.format(dayMonthFormatter)} в ${seen.format(clockFormatter)}"
         }
+    }
+
+    /** Заголовок дня в русской локали: «15 декабря» (месяц в родительном падеже). */
+    private val dayHeaderFormatter = DateTimeFormatter.ofPattern("d MMMM", Locale.forLanguageTag("ru"))
+
+    /**
+     * Плашка даты над группой сообщений: «Сегодня», «Вчера» или «15 декабря».
+     * [zone] нужен для детерминированных тестов.
+     */
+    fun formatDayLabel(epochMillis: Long, zone: ZoneId = ZoneId.systemDefault()): String = try {
+        val date = Instant.ofEpochMilli(epochMillis).atZone(zone).toLocalDate()
+        val today = LocalDate.now(zone)
+        when (date) {
+            today -> "Сегодня"
+            today.minusDays(1) -> "Вчера"
+            else -> date.format(dayHeaderFormatter)
+        }
+    } catch (_: Exception) {
+        ""
+    }
+
+    /** Относятся ли два момента к одному календарному дню (в зоне [zone]). */
+    fun isSameDay(a: Long, b: Long, zone: ZoneId = ZoneId.systemDefault()): Boolean = try {
+        Instant.ofEpochMilli(a).atZone(zone).toLocalDate() ==
+            Instant.ofEpochMilli(b).atZone(zone).toLocalDate()
+    } catch (_: Exception) {
+        false
     }
 }

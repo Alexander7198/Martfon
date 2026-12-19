@@ -1,8 +1,10 @@
 package com.example.martfon.presentation.viewmodels
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.martfon.data.network.api.MessageApi
+import com.example.martfon.data.local.LocalCache
+import com.example.martfon.data.local.UserPreferences
 import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.data.network.dto.StatusRequest
 import com.example.martfon.data.network.dto.UserDto
@@ -19,13 +21,39 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.UUID
 
 class ChatViewModel : ViewModel() {
     private val messageRepository = MessageRepository()
     private val apiService = RetrofitInstance.messageApi
+
+    private companion object {
+        /** HTTP-код из текста ошибки репозитория: "Error: 500 - ...". */
+        val HTTP_CODE = Regex("Error:\\s*(\\d{3})")
+    }
+
+    /**
+     * Похожа ли ошибка на «нет сети / сервер недоступен»: сетевые исключения
+     * (`IOException`/`UnknownHostException`/`ConnectException`/таймаут) или
+     * HTTP ≥ 500. Для HTTP 4xx (например, 404) — нет.
+     */
+    private fun isOfflineError(e: Throwable): Boolean {
+        if (e is IOException || e is UnknownHostException ||
+            e is ConnectException || e is SocketTimeoutException
+        ) {
+            return true
+        }
+        val code = HTTP_CODE.find(e.message ?: "")?.groupValues?.get(1)?.toIntOrNull()
+        // Нет кода (неизвестная ошибка) — тоже считаем сетевой проблемой.
+        return code == null || code >= 500
+    }
 
     private var currentChatId: String = "1f57594a-eea1-4a7e-8ff7-258ac90366a8"
     private var authToken: String? = null
@@ -41,6 +69,13 @@ class ChatViewModel : ViewModel() {
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
+
+    /**
+     * Сеть недоступна, но на экране остаются сохранённые из Room сообщения.
+     * Управляет ненавязчивой плашкой «Нет подключения».
+     */
+    private val _isOffline = MutableStateFlow(false)
+    val isOffline: StateFlow<Boolean> = _isOffline.asStateFlow()
 
     /** Идёт загрузка вложения (фото/файла) — для индикатора прогресса в поле ввода. */
     private val _isUploadingMedia = MutableStateFlow(false)
@@ -193,6 +228,10 @@ class ChatViewModel : ViewModel() {
             _otherUserId.value = null
             _chatParticipants.value = emptyList()
             _participantCount.value = 0
+            // Лента пересобирается для нового пользователя (сначала из кэша Room,
+            // затем с сервера) — «свои»/«чужие» сообщения не должны залипать.
+            _messages.value = emptyList()
+            _isOffline.value = false
         }
         authToken = token
         messageRepository.setToken(token)
@@ -219,26 +258,62 @@ class ChatViewModel : ViewModel() {
     }
 
     fun loadMessages(silent: Boolean = false) {
-        if (authToken == null) return
-
         viewModelScope.launch {
+            val cache = LocalCache.repository
+            // Действующий владелец кэша (firebase_uid). Если токен ещё не задан —
+            // берём его из сохранённых настроек пользователя.
+            val owner = ownerUid()
+
+            // 1) Cache-First: если лента пуста, мгновенно показываем сохранённую
+            //    историю из Room — экран открывается за 0 мс, без спиннера.
+            if (!silent && _messages.value.isEmpty() && cache != null && owner != null) {
+                val cached = cache.getMessages(currentChatId, owner)
+                Log.d("RoomCache", "loadMessages: cache(chat=$currentChatId) -> ${cached.size}")
+                if (cached.isNotEmpty()) {
+                    _messages.value = cached
+                    _isLoading.value = false
+                }
+            }
             if (!silent) {
-                _isLoading.value = true
+                // Полноэкранный спиннер — только если показывать пока нечего.
+                if (_messages.value.isEmpty()) _isLoading.value = true
                 _error.value = null
             }
 
+            if (owner == null) {
+                // Нет ни токена, ни сохранённых настроек — нечего синхронизировать.
+                if (!silent) _isLoading.value = false
+                return@launch
+            }
+
+            // 2) Фоновая синхронизация: сервер отдаёт ВСЮ историю чата, поэтому
+            //    локальный кэш заменяется целиком (удаляются сообщения, пропавшие
+            //    на сервере), а UI плавно приводится в соответствие. При сетевой
+            //    ошибке уже показанные (кэшированные) сообщения НЕ стираются.
             try {
                 val result = messageRepository.getMessages(currentChatId)
                 result.onSuccess { messageResponses ->
                     val loaded = messageResponses.map { it.toDomain() }
-                    // Накапливаем: уже показанные сообщения не теряем, а новые
-                    // из ответа сервера подмешиваем (уникальные по id).
-                    // Пустой ответ/ошибка больше НЕ затирают экран.
-                    _messages.value = mergeMessages(_messages.value, loaded)
+                    cache?.replaceMessages(currentChatId, loaded)
+                    _messages.value = syncMessages(_messages.value, loaded)
+                    _isOffline.value = false
                 }.onFailure { exception ->
+                    val offline = isOfflineError(exception)
+                    if (offline) {
+                        Log.e(
+                            "RoomCache",
+                            "loadMessages: нет сети — оставляем кэш (${_messages.value.size})"
+                        )
+                    }
+                    _isOffline.value = offline
                     if (!silent) _error.value = exception.message ?: "Ошибка загрузки"
                 }
             } catch (e: Exception) {
+                val offline = isOfflineError(e)
+                if (offline) {
+                    Log.e("RoomCache", "loadMessages: сеть недоступна — оставляем кэш")
+                }
+                _isOffline.value = offline
                 if (!silent) _error.value = e.message ?: "Ошибка загрузки"
             } finally {
                 if (!silent) _isLoading.value = false
@@ -247,15 +322,39 @@ class ChatViewModel : ViewModel() {
     }
 
     /**
-     * Объединяет уже показанные сообщения с загруженными с сервера.
-     * Дубликаты (по [Message.id]) схлопываются, серверные данные приоритетнее.
-     * Результат отсортирован по времени по возрастанию (старые → новые).
+     * Действующий ownerUid (firebase_uid пользователя): текущий токен, либо —
+     * если он ещё не задан — значение из сохранённых настроек (`UserPreferences`).
+     * Возвращает `null`, только если нет ни токена, ни сохранённых настроек.
      */
-    private fun mergeMessages(existing: List<Message>, loaded: List<Message>): List<Message> {
-        val byId = LinkedHashMap<String, Message>()
-        existing.forEach { byId[it.id] = it }
-        loaded.forEach { byId[it.id] = it }
-        return byId.values.sortedBy { it.timestamp }
+    private suspend fun ownerUid(): String? {
+        authToken?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        val ctx = LocalCache.context ?: return null
+        return try {
+            UserPreferences(ctx).authToken.first()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            // Настройки недоступны — работаем без кэша, не роняем синхронизацию.
+            null
+        }
+    }
+
+    /**
+     * Приводит показанную ленту в соответствие с серверной историей.
+     *
+     * Сервер отдаёт ВСЮ историю чата, поэтому его данные — истина: сообщения,
+     * исчезнувшие на сервере (удалены у всех), убираются из ленты. Сохраняем
+     * только «хвостовые» локальные сообщения (оптимистичные, которых ещё нет на
+     * сервере — например, только что отправленное), чтобы они не мигали до
+     * подтверждения. Результат отсортирован по времени (старые → новые).
+     */
+    private fun syncMessages(existing: List<Message>, loaded: List<Message>): List<Message> {
+        val serverIds = loaded.map { it.id }.toSet()
+        val newestServerTs = loaded.maxOfOrNull { it.timestamp } ?: 0L
+        val pendingLocal = existing.filter { m ->
+            m.id !in serverIds && m.timestamp >= newestServerTs
+        }
+        return (loaded + pendingLocal)
+            .distinctBy { it.id }
+            .sortedBy { it.timestamp }
     }
 
     fun updateMessageText(text: String) {
@@ -509,6 +608,10 @@ class ChatViewModel : ViewModel() {
     /** Убирает сообщение из локального списка UI (сразу, без ожидания сети). */
     private fun removeMessageLocally(messageId: String) {
         _messages.value = _messages.value.filterNot { it.id == messageId }
+        // Синхронно чистим и кэш Room, чтобы удалённое не вернулось при открытии.
+        viewModelScope.launch {
+            LocalCache.repository?.deleteMessage(currentChatId, messageId)
+        }
     }
 
     /** Похожа ли ошибка на «сообщение не найдено» (HTTP 404). */

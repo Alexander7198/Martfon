@@ -9,7 +9,7 @@ lifecycleRuntimeKtx = "2.10.0"
 activityCompose = "1.12.4"
 composeBom = "2026.02.01"
 compose-compiler = "2.3.10"
-ksp = "2.0.21-1.0.28"
+ksp = "2.3.10"
 
 
 [libraries]
@@ -35,4 +35,6 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 # Плагин для Kotlin Compose Compiler
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "compose-compiler" }
+# KSP (Kotlin Symbol Processing) — кодогенерация Room (совместим с Kotlin 2.3.10)
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 

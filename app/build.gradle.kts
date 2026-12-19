@@ -4,6 +4,10 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    // KSP — кодогенерация Room (@Entity/@Dao/@Database). Версия KSP совпадает с
+    // версией Kotlin (2.3.10). kapt убран: в связке с Room он падал на метаданных
+    // Kotlin 2.3 ([MissingType]) — KSP эту проблему не имеет.
+    alias(libs.plugins.ksp)
     id("com.google.gms.google-services")
 }
 
@@ -73,10 +77,12 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
-    // База данных Room
-    implementation("androidx.room:room-runtime:2.6.1")
-    implementation("androidx.room:room-ktx:2.6.1")
-    implementation("androidx.room:room-compiler:2.6.1")
+    // База данных Room (локальный офлайн-кэш чатов и сообщений, Этап 4).
+    // Компилятор аннотаций Room генерируется через KSP (см. plugins выше).
+    // Версия 2.8.5 — совместима с Kotlin 2.3.10.
+    implementation("androidx.room:room-runtime:2.8.5")
+    implementation("androidx.room:room-ktx:2.8.5")
+    ksp("androidx.room:room-compiler:2.8.5")
 
     // Сеть
     implementation("com.squareup.retrofit2:retrofit:2.11.0")

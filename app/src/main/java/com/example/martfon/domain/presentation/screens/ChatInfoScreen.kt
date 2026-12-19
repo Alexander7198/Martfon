@@ -56,6 +56,8 @@ fun ChatInfoScreen(
     firebaseToken: String,
     onBack: () -> Unit,
     onLeft: () -> Unit = onBack,
+    // Тап по участнику — открыть его профиль (обрабатывает ChatScreen).
+    onOpenUserProfile: ((userId: String) -> Unit)? = null,
     viewModel: ChatInfoViewModel = viewModel()
 ) {
     LaunchedEffect(chatId, firebaseToken) {
@@ -151,6 +153,7 @@ fun ChatInfoScreen(
                 onRename = { showRename = true },
                 onAddParticipant = { viewModel.loadCandidates(); showAdd = true },
                 onRemoveParticipant = { participantPendingRemove = it },
+                onOpenUserProfile = onOpenUserProfile,
                 onLeave = { showLeaveConfirm = true }
             )
         }
@@ -227,6 +230,7 @@ private fun ChatInfoContent(
     onRename: () -> Unit,
     onAddParticipant: () -> Unit,
     onRemoveParticipant: (ParticipantDto) -> Unit,
+    onOpenUserProfile: ((userId: String) -> Unit)?,
     onLeave: () -> Unit
 ) {
     LazyColumn(
@@ -290,7 +294,12 @@ private fun ChatInfoContent(
             ParticipantRow(
                 p = p,
                 canRemove = isAdmin && !p.isAdmin,
-                onRemove = { onRemoveParticipant(p) }
+                onRemove = { onRemoveParticipant(p) },
+                onClick = {
+                    p.firebaseUid?.takeIf { it.isNotBlank() }?.let { uid ->
+                        onOpenUserProfile?.invoke(uid)
+                    }
+                }
             )
         }
 
@@ -356,10 +365,14 @@ private fun ActionButton(icon: ImageVector, label: String, onClick: () -> Unit) 
 private fun ParticipantRow(
     p: ParticipantDto,
     canRemove: Boolean,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onClick: (() -> Unit)? = null
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = onClick != null) { onClick?.invoke() }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Avatar(title = p.title, imageUrl = p.avatarUrl, size = 48.dp)

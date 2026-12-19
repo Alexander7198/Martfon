@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -61,12 +63,15 @@ import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.example.martfon.R
+import com.example.martfon.data.local.WallpaperPreferences
 import com.example.martfon.data.network.ApiConfig
 import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.domain.model.ChatPreview
 import com.example.martfon.domain.model.ContactEntry
 import com.example.martfon.domain.presentation.viewmodels.HomeViewModel
 import com.example.martfon.ui.theme.BrandPalette
+import com.example.martfon.ui.theme.ChatWallpaper
+import com.example.martfon.ui.theme.ChatWallpaperPreviewCard
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -93,6 +98,12 @@ fun HomeScreen(
     onOpenChat: (chatId: String, title: String, otherUserId: String, isGroup: Boolean) -> Unit,
     onLogout: () -> Unit,
     currentUserAvatarUrl: String? = null,
+    // Одноразовый запрос из MainActivity: открыть вкладку «Профиль» (тап по себе
+    // в групповом чате). После переключения вкладки вызывается [onProfileTabConsumed].
+    openProfileTab: Boolean = false,
+    onProfileTabConsumed: () -> Unit = {},
+    // Смена имени/аватара в профиле: обновляем имя/фото в капсуле и сообщаем наверх.
+    onProfileUpdated: (displayName: String?, avatarUrl: String?) -> Unit = { _, _ -> },
     viewModel: HomeViewModel = viewModel()
 ) {
     // Токен + загрузка списка чатов. Эффект перезапускается при каждом
@@ -104,12 +115,33 @@ fun HomeScreen(
     }
 
     val context = LocalContext.current
+    // Обои чата: выбранный фон применяется во всех чатах и обновляется мгновенно
+    // (общий StateFlow из SharedPreferences — см. WallpaperPreferences).
+    val wallpaperPrefs = remember(context) { WallpaperPreferences.getInstance(context) }
+    val selectedWallpaper by wallpaperPrefs.selected.collectAsState()
     var selectedTab by remember { mutableStateOf(HomeTab.CHATS) }
+
+    // Одноразовый запрос из MainActivity: открыть вкладку «Профиль» (тап по себе
+    // в групповом чате). После переключения сообщаем наверх, что запрос отработан.
+    LaunchedEffect(openProfileTab) {
+        if (openProfileTab) {
+            selectedTab = HomeTab.PROFILE
+            onProfileTabConsumed()
+        }
+    }
+
+    // Локальные имя/аватар текущего пользователя: обновляются сразу после правки
+    // в профиле (нижняя капсула и вкладка «Профиль» синхронны). Сбрасываются при
+    // смене пользователя (ключ — входные параметры).
+    var profileName by remember(currentUserName) { mutableStateOf(currentUserName) }
+    var profileAvatar by remember(currentUserAvatarUrl) { mutableStateOf(currentUserAvatarUrl) }
 
     val chats by viewModel.chats.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val isSearchActive by viewModel.isSearchActive.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    // Сеть недоступна — на экране сохранённые из Room чаты (плашка).
+    val isOffline by viewModel.isOffline.collectAsState()
 
     val people by viewModel.people.collectAsState()
     val isLoadingPeople by viewModel.isLoadingPeople.collectAsState()
@@ -199,6 +231,7 @@ fun HomeScreen(
                 chats = filteredChats,
                 people = people,
                 isLoading = isLoading,
+                isOffline = isOffline,
                 isLoadingPeople = isLoadingPeople,
                 isSearchActive = isSearchActive,
                 searchQuery = searchQuery,
@@ -230,16 +263,21 @@ fun HomeScreen(
                 onInvite = { entry -> shareInvite(context, entry) }
             )
 
-            HomeTab.SETTINGS -> PlaceholderTab(
-                title = "Настройки",
-                subtitle = "Здесь появятся настройки приложения",
-                icon = Icons.Filled.Settings
+            HomeTab.SETTINGS -> SettingsTab(
+                selectedWallpaper = selectedWallpaper,
+                onSelectWallpaper = { wallpaperPrefs.setSelected(it) }
             )
 
-            HomeTab.PROFILE -> ProfileTab(
-                userName = currentUserName,
-                avatarUrl = currentUserAvatarUrl,
-                onLogout = onLogout
+            HomeTab.PROFILE -> ProfileScreen(
+                firebaseToken = firebaseToken,
+                fallbackName = profileName,
+                fallbackAvatarUrl = profileAvatar,
+                onLogout = onLogout,
+                onProfileUpdated = { name, avatar ->
+                    if (!name.isNullOrBlank()) profileName = name
+                    profileAvatar = avatar
+                    onProfileUpdated(name, avatar)
+                }
             )
         }
 
@@ -263,8 +301,8 @@ fun HomeScreen(
             FloatingCapsuleBar(
                 selected = selectedTab,
                 onSelect = { selectedTab = it },
-                userName = currentUserName,
-                avatarUrl = currentUserAvatarUrl,
+                userName = profileName,
+                avatarUrl = profileAvatar,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -358,6 +396,7 @@ private fun ChatsTab(
     chats: List<ChatPreview>,
     people: List<UserDto>,
     isLoading: Boolean,
+    isOffline: Boolean,
     isLoadingPeople: Boolean,
     isSearchActive: Boolean,
     searchQuery: String,
@@ -395,6 +434,11 @@ private fun ChatsTab(
                 onSearchClick = onOpenSearch,
                 onMenuClick = { /* TODO: меню из трёх точек */ }
             )
+
+            // Ненавязчивая плашка «Нет подключения» — показаны данные из Room.
+            if (isOffline) {
+                OfflineBanner()
+            }
 
             when {
                 // Загрузка списка чатов с сервера.
@@ -446,6 +490,39 @@ private fun EmptyChatsState() {
             color = BrandPalette.Muted,
             fontSize = 16.sp
         )
+    }
+}
+
+/**
+ * Ненавязчивая плашка «Нет подключения»: показывается, когда сервер недоступен,
+ * но на экране остаются сохранённые в Room чаты (данные не стираются).
+ */
+@Composable
+private fun OfflineBanner() {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFFFFF4E5)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFFB020))
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Нет подключения — показаны сохранённые чаты",
+                color = BrandPalette.OnSurface,
+                fontSize = 12.sp
+            )
+        }
     }
 }
 
@@ -1443,6 +1520,78 @@ private fun shareInvite(context: Context, entry: ContactEntry) {
         putExtra(Intent.EXTRA_TEXT, text)
     }
     context.startActivity(Intent.createChooser(intent, "Пригласить в Martfon"))
+}
+
+// ===== Вкладка «Настройки» =====
+
+/**
+ * Экран настроек. Секция «Оформление» → «Фон чата»: сетка 2×2 с мини-превью
+ * всех обоев ([ChatWallpaperPreviewCard]). Тап по карточке сразу сохраняет выбор
+ * (см. [WallpaperPreferences]) — фон обновляется во всех чатах мгновенно.
+ */
+@Composable
+private fun SettingsTab(
+    selectedWallpaper: ChatWallpaper,
+    onSelectWallpaper: (ChatWallpaper) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+    ) {
+        Spacer(modifier = Modifier.height(20.dp))
+        Text(
+            text = "Настройки",
+            color = BrandPalette.Indigo,
+            fontWeight = FontWeight.Bold,
+            fontSize = 24.sp
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(
+            text = "Оформление",
+            color = BrandPalette.Muted,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Фон чата",
+            color = BrandPalette.OnSurface,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = "Выберите обои — они применятся во всех чатах.",
+            color = BrandPalette.Muted,
+            fontSize = 13.sp
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Сетка 2×2 с обоями (по две карточки в ряд).
+        ChatWallpaper.values().toList().chunked(2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                rowItems.forEach { wallpaper ->
+                    ChatWallpaperPreviewCard(
+                        wallpaper = wallpaper,
+                        selected = wallpaper == selectedWallpaper,
+                        onClick = { onSelectWallpaper(wallpaper) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                // Ровняем неполную последнюю строку спейсером.
+                repeat(2 - rowItems.size) { Spacer(modifier = Modifier.weight(1f)) }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
+        Spacer(modifier = Modifier.height(120.dp))
+    }
 }
 
 // ===== Экраны-заглушки вкладок =====

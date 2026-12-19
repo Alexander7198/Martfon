@@ -13,3 +13,7 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Логи и служебные файлы Kotlin/Gradle (не попадают в Git)
+*.log
+.kotlin/

@@ -12,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -41,10 +43,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +64,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.martfon.data.local.WallpaperPreferences
 import com.example.martfon.data.network.ApiConfig
 import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.data.network.dto.UserDto
@@ -67,6 +75,8 @@ import com.example.martfon.domain.util.MediaUtils
 import com.example.martfon.domain.util.TimeUtils
 import com.example.martfon.presentation.viewmodels.ChatViewModel
 import com.example.martfon.ui.theme.BrandPalette
+import com.example.martfon.ui.theme.ChatWallpaper
+import com.example.martfon.ui.theme.ChatWallpaperBackground
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -76,9 +86,12 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.os.Build
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.util.Log
-import android.widget.VideoView
+import android.view.Surface
+import android.view.TextureView
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -133,6 +146,10 @@ fun ChatScreen(
     onBack: (() -> Unit)? = null,  // Возврат на главный экран (если открыт из списка чатов)
     chatTitle: String? = null,     // Название чата (для группы — название группы)
     isGroup: Boolean = false,      // Групповой чат
+    // Открыть другой чат по id (из вкладки «Общие группы» профиля пользователя).
+    onOpenChat: ((chatId: String, title: String, isGroup: Boolean) -> Unit)? = null,
+    // Тап по себе (своё имя/аватар в группе): перейти на свою вкладку «Профиль».
+    onOpenOwnProfile: (() -> Unit)? = null,
     viewModel: ChatViewModel = viewModel()
 ) {
     // Устанавливаем токен и chatId при открытии экрана.
@@ -145,8 +162,33 @@ fun ChatScreen(
         viewModel.loadChatHeader()
     }
 
-    // Экран информации о чате (открывается по тапу на шапку).
+    // Экран информации о чате (открывается по тапу на шапку группы).
     var showInfo by remember { mutableStateOf(false) }
+    // Профиль пользователя (открывается по тапу на аватар/имя в чате и на
+    // участника в информации о чате). null — экран закрыт.
+    var profileUserId by remember { mutableStateOf<String?>(null) }
+
+    // Экран профиля собеседника/участника — поверх чата.
+    val profileTarget = profileUserId
+    if (profileTarget != null) {
+        UserProfileScreen(
+            userId = profileTarget,
+            firebaseToken = firebaseToken,
+            onBack = { profileUserId = null },
+            // «Чат» — открыть/создать личный чат с этим пользователем.
+            onOpenChat = { uid, title ->
+                profileUserId = null
+                onOpenDirectChat?.invoke(uid, title)
+            },
+            // «Общие группы» — переход в общий групповой чат.
+            onOpenGroup = { groupId, groupTitle ->
+                profileUserId = null
+                onOpenChat?.invoke(groupId, groupTitle, true)
+            }
+        )
+        return
+    }
+
     if (showInfo) {
         ChatInfoScreen(
             chatId = chatId,
@@ -161,6 +203,12 @@ fun ChatScreen(
                 // переписку, возвращаясь на главный экран (список чатов).
                 showInfo = false
                 onBack?.invoke()
+            },
+            // Тап по участнику группы — открываем его профиль (себя — своя вкладка).
+            onOpenUserProfile = { uid ->
+                showInfo = false
+                if (uid == firebaseToken) onOpenOwnProfile?.invoke()
+                else profileUserId = uid
             }
         )
         return
@@ -191,11 +239,25 @@ fun ChatScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     val isUploadingMedia by viewModel.isUploadingMedia.collectAsState()
+    // Сеть недоступна — на экране сохранённые из Room сообщения (плашка).
+    val offline by viewModel.isOffline.collectAsState()
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
     val context = LocalContext.current
+
+    // Обои чата: выбранный в настройках фон применяется ко всем чатам и
+    // обновляется мгновенно (общий StateFlow из SharedPreferences).
+    val wallpaperPrefs = remember { WallpaperPreferences.getInstance(context) }
+    val wallpaper by wallpaperPrefs.selected.collectAsState()
+
+    // Высота плавающей шапки (статус-бар + капсула 46.dp + отступы 8/8) — верхний
+    // contentPadding списка: первые сообщения показываются под шапкой, а при
+    // прокрутке уходят ПОД неё (фон верхней области прозрачный).
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarsBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val listTopPadding = statusBarTop + 62.dp
 
     // Вложение, выбранное для отправки. Пока оно задано — показываем диалог
     // предпросмотра с полем «Добавить подпись...» и кнопкой «Отправить».
@@ -468,203 +530,29 @@ fun ChatScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Назад"
-                            )
-                        }
-                    }
-                },
-                title = {
-                    Row(
-                        modifier = Modifier.clickable { showInfo = true },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Avatar(
-                            title = headerTitle ?: chatTitle ?: getShortUid(peerId),
-                            imageUrl = headerAvatarUrl,
-                            size = 36.dp
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = headerTitle ?: chatTitle
-                                    ?: if (groupChat) "Групповой чат"
-                                    else "Чат с: ${getShortUid(peerId)}",
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            if (groupChat && participantCount > 0) {
-                                // «N участников, M в сети» — если кто-то онлайн,
-                                // добавляем зелёную точку и выделяем цветом.
-                                val onlineCount = chatParticipants.count {
-                                    it.isOnline == true || it.status == "online"
-                                }
-                                // Строка статуса кликабельна — открывает список участников.
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.clickable { showParticipantsSheet = true }
-                                ) {
-                                    if (onlineCount > 0) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(BrandPalette.Online)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                    }
-                                    Text(
-                                        text = participantsLabel(participantCount),
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    if (onlineCount > 0) {
-                                        Text(
-                                            text = ", ",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        Text(
-                                            text = "$onlineCount в сети",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = BrandPalette.Online,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            } else if (!groupChat && peerId.isNotBlank()) {
-                                otherUserStatus?.let { user ->
-                                    // Онлайн (status=='online' и свежий last_seen от
-                                    // сервера) — зелёная точка + «в сети». Иначе —
-                                    // человекочитаемое время последнего визита.
-                                    val online = user.online
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(top = 2.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (online) BrandPalette.Online
-                                                    else Color.Gray
-                                                )
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = if (online) "в сети"
-                                            else TimeUtils.formatLastSeen(user.lastSeen),
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                actions = {
-                    // Кнопка смены аккаунта ⇄ — переключает ТОЛЬКО между участниками текущего чата.
-                    Box {
-                        IconButton(
-                            onClick = { showParticipantMenu = true },
-                            // Пока участники грузятся или список пуст — кнопка неактивна.
-                            enabled = !participantsLoading && chatParticipants.isNotEmpty(),
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            if (participantsLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.SwapHoriz,
-                                    contentDescription = "Сменить аккаунт (участники чата)"
-                                )
-                            }
-                        }
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Обои чата на 100% экрана: от самого верха (под статус-баром) до самого
+        // низа (под панелью ввода) — без белых полос сверху и снизу.
+        ChatWallpaperBackground(
+            wallpaper = wallpaper,
+            modifier = Modifier.fillMaxSize()
+        )
 
-                        DropdownMenu(
-                            expanded = showParticipantMenu,
-                            onDismissRequest = { showParticipantMenu = false }
-                        ) {
-                            chatParticipants.forEach { participant ->
-                                val uid = participant.firebaseUid
-                                val isCurrent = uid != null && uid == firebaseToken
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            // Активного пользователя помечаем галочкой и цветом.
-                                            if (isCurrent) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Check,
-                                                    contentDescription = "Текущий пользователь",
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                            }
-                                            Column {
-                                                Text(
-                                                    text = participant.title,
-                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (isCurrent) {
-                                                        MaterialTheme.colorScheme.primary
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurface
-                                                    }
-                                                )
-                                                if (participant.isAdmin) {
-                                                    Text(
-                                                        text = "Админ",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = BrandPalette.Muted
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onClick = {
-                                        showParticipantMenu = false
-                                        // Переключаемся только если выбран ДРУГОЙ участник.
-                                        if (uid != null && !isCurrent) {
-                                            onSwitchUser(uid)
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { _ ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Лента сообщений занимает ВЕСЬ экран: при прокрутке уходит под
+                // шапку сверху и под панель ввода + системные кнопки снизу.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (videoActive) Modifier.blur(20.dp) else Modifier)
+                ) {
 
-                    // Кнопка выхода
-                    IconButton(onClick = onLogout) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                            contentDescription = "Выйти"
-                        )
-                    }
-                }
-            )
-        }
-    ) { paddingValues ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Сообщения (во время записи видео-кружочка фон размывается).
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .then(if (videoActive) Modifier.blur(20.dp) else Modifier)
-            ) {
-                when {
+
+                    when {
                     isLoading && messages.isEmpty() -> {
                         Box(
                             modifier = Modifier.fillMaxSize(),
@@ -696,8 +584,49 @@ fun ChatScreen(
                         LazyColumn(
                             state = listState,
                             reverseLayout = false,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(vertical = 8.dp)
+                            // Альфа-маска затухания наложена ТОЛЬКО на сам список
+                            // сообщений: offscreen-слой нужен, чтобы DstIn-градиент
+                            // гасил альфу сообщений, но НЕ трогал обои чата под ними
+                            // (обои остаются на 100% яркими по всему экрану).
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                }
+                                .drawWithContent {
+                                    drawContent()
+                                    val h = size.height
+                                    if (h > 0f) {
+                                        // Переходы альфы строго по границам капсул:
+                                        // нижняя граница верхней шапки и верхняя
+                                        // граница нижней капсулы ввода.
+                                        val topLine = (statusBarTop + 62.dp).toPx()
+                                        val bottomLine =
+                                            h - navBarsBottom.toPx() - 63.dp.toPx()
+                                        val topStop = (topLine / h).coerceIn(0f, 1f)
+                                        val bottomStart = (bottomLine / h).coerceIn(0f, 1f)
+                                        if (topStop > 0f && bottomStart > topStop &&
+                                            bottomStart < 1f
+                                        ) {
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    // Верх: 0.15 → 1.0 к нижней границе шапки.
+                                                    0f to Color.Black.copy(alpha = 0.15f),
+                                                    topStop to Color.Black.copy(alpha = 1f),
+                                                    // Центр: 1.0 (сообщения чёткие).
+                                                    // Низ: 1.0 → 0.15 к нижнему краю экрана.
+                                                    bottomStart to Color.Black.copy(alpha = 1f),
+                                                    1f to Color.Black.copy(alpha = 0.14f)
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                        }
+                                    }
+                                },
+                            contentPadding = PaddingValues(
+                                top = listTopPadding,
+                                bottom = 76.dp + navBarsBottom
+                            )
                         ) {
                             itemsIndexed(
                                 items = messages,
@@ -712,19 +641,33 @@ fun ChatScreen(
                                     (previous == null ||
                                         previous.isSystem ||
                                         previous.senderId != message.senderId)
-                                MessageBubble(
-                                    message = message,
-                                    isGroup = groupChat,
-                                    showSenderInfo = showSenderInfo,
-                                    mediaToken = firebaseToken,
-                                    currentUserId = firebaseToken,
-                                    peerName = headerTitle,
-                                    isGroupChat = groupChat,
-                                    onReact = { id, emoji -> viewModel.toggleReaction(id, emoji) },
-                                    onEdit = { id, text -> viewModel.editMessage(id, text) },
-                                    onDelete = { id, scope -> viewModel.deleteMessage(id, scope) },
-                                    modifier = Modifier.animateItemPlacement()
-                                )
+                                // Плашку даты показываем в начале истории и на смене дня.
+                                val showDateHeader = previous == null ||
+                                    !TimeUtils.isSameDay(previous.timestamp, message.timestamp)
+                                Column(modifier = Modifier.animateItemPlacement()) {
+                                    if (showDateHeader) {
+                                        DayHeaderChip(timestamp = message.timestamp)
+                                    }
+                                    MessageBubble(
+                                        message = message,
+                                        isGroup = groupChat,
+                                        showSenderInfo = showSenderInfo,
+                                        mediaToken = firebaseToken,
+                                        currentUserId = firebaseToken,
+                                        peerName = headerTitle,
+                                        isGroupChat = groupChat,
+                                        onReact = { id, emoji -> viewModel.toggleReaction(id, emoji) },
+                                        onEdit = { id, text -> viewModel.editMessage(id, text) },
+                                        onDelete = { id, scope -> viewModel.deleteMessage(id, scope) },
+                                        onSenderClick = { uid ->
+                                            // Тап по имени/аватару отправителя — профиль
+                                            // этого человека (себя — своя вкладка «Профиль»).
+                                            if (uid == firebaseToken) onOpenOwnProfile?.invoke()
+                                            else profileUserId = uid
+                                        },
+                                        modifier = Modifier
+                                    )
+                                }
                             }
 
                             item {
@@ -735,7 +678,13 @@ fun ChatScreen(
                 }
             }
 
-            // Поле ввода (во время записи голосового панель превращается в капсулу).
+            // Капсула ввода «парит» внизу поверх обоев и прокрученных сообщений
+            // (во время записи голосового панель превращается в капсулу записи).
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+            ) {
             MessageInput(
                 newMessageText = newMessageText,
                 onTextChange = { viewModel.updateMessageText(it) },
@@ -781,7 +730,45 @@ fun ChatScreen(
                     ).show()
                 }
             )
+                }
+            }
         }
+        // Плавающая шапка: три «парящие» капсулы поверх обоев чата.
+        FloatingChatHeader(
+            modifier = Modifier.align(Alignment.TopCenter),
+            showBack = onBack != null,
+            onBack = { onBack?.invoke() },
+            title = headerTitle ?: chatTitle
+                ?: if (groupChat) "Групповой чат" else "Чат с: ${getShortUid(peerId)}",
+            avatarUrl = headerAvatarUrl,
+            onInfoClick = {
+                // В группе — информация о чате; в личном чате — профиль собеседника.
+                if (groupChat) {
+                    showInfo = true
+                } else if (peerId.isNotBlank()) {
+                    profileUserId = peerId
+                }
+            },
+            groupChat = groupChat,
+            participantCount = participantCount,
+            onlineCount = chatParticipants.count { it.isOnline == true || it.status == "online" },
+            privateStatusText = otherUserStatus?.let {
+                if (it.online) "в сети" else TimeUtils.formatLastSeen(it.lastSeen)
+            },
+            privateOnline = otherUserStatus?.online == true,
+            // Офлайн: сервер недоступен, показываем сохранённые из Room сообщения.
+            // Статус «Ожидание сети...» выводится прямо в центральной капсуле,
+            // под названием чата (без отдельной плашки поверх сообщений).
+            isOffline = offline,
+            onParticipantsClick = { showParticipantsSheet = true },
+            participants = chatParticipants,
+            participantsLoading = participantsLoading,
+            currentUid = firebaseToken,
+            menuExpanded = showParticipantMenu,
+            onMenuExpandedChange = { showParticipantMenu = it },
+            onSwitchUser = onSwitchUser,
+            onLogout = onLogout
+        )
     }
 
     // Полноэкранный оверлей записи видео-кружочка (размытый тёмный фон + круг).
@@ -869,6 +856,8 @@ fun MessageBubble(
     onReact: (String, String) -> Unit = { _, _ -> },
     onEdit: (String, String) -> Unit = { _, _ -> },
     onDelete: (String, String) -> Unit = { _, _ -> },
+    // Тап по имени/аватару отправителя (группа) — открыть его профиль.
+    onSenderClick: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Системное событие группы — по центру, без пузыря и без статуса прочтения.
@@ -935,11 +924,13 @@ fun MessageBubble(
             // Для «продолжения» серии оставляем отступ — пузыри не «прыгают».
             if (isGroup && !isSentByMe) {
                 if (showSenderInfo) {
-                    Avatar(
-                        title = message.senderName ?: message.senderId,
-                        imageUrl = message.senderAvatarUrl,
-                        size = 30.dp
-                    )
+                    Box(modifier = Modifier.clickable { onSenderClick(message.senderId) }) {
+                        Avatar(
+                            title = message.senderName ?: message.senderId,
+                            imageUrl = message.senderAvatarUrl,
+                            size = 30.dp
+                        )
+                    }
                 } else {
                     Spacer(modifier = Modifier.size(30.dp))
                 }
@@ -968,6 +959,7 @@ fun MessageBubble(
                     token = mediaToken,
                     timeText = timeText,
                     showSenderHeader = isGroup && !isSentByMe && showSenderInfo,
+                    onSenderClick = onSenderClick,
                     onOpen = { viewerUrl = it },
                     onLongPress = openMenu
                 )
@@ -983,7 +975,8 @@ fun MessageBubble(
                                 text = message.senderName ?: message.senderId,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
-                                color = senderNameColor(message.senderId)
+                                color = senderNameColor(message.senderId),
+                                modifier = Modifier.clickable { onSenderClick(message.senderId) }
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                         }
@@ -1192,6 +1185,8 @@ private fun PhotoBubble(
     token: String,
     timeText: String,
     showSenderHeader: Boolean = false,
+    // Тап по имени отправителя (группа) — открыть его профиль.
+    onSenderClick: (String) -> Unit = {},
     onOpen: (String) -> Unit,
     onLongPress: () -> Unit
 ) {
@@ -1223,7 +1218,9 @@ private fun PhotoBubble(
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = senderNameColor(message.senderId),
-                modifier = Modifier.padding(bottom = 2.dp)
+                modifier = Modifier
+                    .padding(bottom = 2.dp)
+                    .clickable { onSenderClick(message.senderId) }
             )
         }
         Column(
@@ -1273,6 +1270,32 @@ private fun PhotoBubble(
 }
 
 /**
+ * Плашка даты по центру списка сообщений («Сегодня», «Вчера», «15 декабря»).
+ * Полупрозрачная тёмная капсула с белым текстом — новый фон просвечивает сквозь неё.
+ */
+@Composable
+private fun DayHeaderChip(timestamp: Long) {
+    val label = remember(timestamp) { TimeUtils.formatDayLabel(timestamp) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.Black.copy(alpha = 0.28f))
+                .padding(horizontal = 10.dp, vertical = 3.dp)
+        )
+    }
+}
+
+/**
  * Полупрозрачная тёмная капсула с временем отправки и галочками прочтения
  * (✓ / ✓✓). Размещается поверх фото в правом нижнем углу.
  */
@@ -1282,7 +1305,7 @@ private fun MessageMetaCapsule(
     isSentByMe: Boolean,
     isRead: Boolean,
     modifier: Modifier = Modifier,
-    backgroundAlpha: Float = 0.55f
+    backgroundAlpha: Float = 0.28f
 ) {
     Row(
         modifier = modifier
@@ -1530,10 +1553,10 @@ fun MessageInput(
     val cancelThresholdPx = with(density) { RECORD_CANCEL_SWIPE_DP.dp.toPx() }
 
     // Место справа под круглую кнопку: компактное в обычном состоянии (кнопка
-    // 40.dp), увеличенное во время записи голосового (кнопка 68.dp + ореол).
-    // Анимируем, чтобы кнопка плавно возвращалась к компактному размеру.
+    // 36.dp + зазор 4.dp до края капсулы), увеличенное во время записи голосового
+    // (68.dp + ореол). Анимируем, чтобы кнопка плавно возвращалась к компактному.
     val endReserve by animateDpAsState(
-        targetValue = if (isRecordingVoice) 94.dp else 48.dp,
+        targetValue = if (isRecordingVoice) 94.dp else 44.dp,
         animationSpec = tween(180),
         label = "inputEndReserve"
     )
@@ -1543,21 +1566,26 @@ fun MessageInput(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            tonalElevation = 2.dp
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp),
+            shape = RoundedCornerShape(22.dp),
+            // Плотная (непрозрачная) капсула ввода: сообщения под ней не
+            // просвечивают; лёгкая тень отделяет её от обоев.
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 2.dp
         ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    // Справа резервируем место под круглую кнопку (40.dp обычно,
-                    // больше — только во время записи голосового).
-                    .padding(start = 16.dp, end = endReserve, top = 8.dp, bottom = 8.dp),
+                    .fillMaxSize()
+                    // Справа резервируем место под круглую кнопку (36.dp + зазор 4.dp),
+                    // больше — только во время записи голосового.
+                    .padding(start = 16.dp, end = endReserve),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Левая часть: поле ввода + скрепка ИЛИ капсула записи.
@@ -1605,7 +1633,7 @@ fun MessageInput(
                                 IconButton(
                                     onClick = { menuExpanded = true },
                                     enabled = isEnabled && !isUploading,
-                                    modifier = Modifier.size(40.dp)
+                                    modifier = Modifier.size(36.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.AttachFile,
@@ -1650,11 +1678,16 @@ fun MessageInput(
 
 
         // 3) Правая кнопка ПОВЕРХ капсулы: отправка текста ИЛИ запись.
-        Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+        // Зазор 4.dp до правого края капсулы — кнопка не «прилипает» к краю.
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 4.dp)
+        ) {
             val hasText = newMessageText.trim().isNotEmpty()
             when {
                 isUploading -> {
-                    Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp
@@ -1665,7 +1698,7 @@ fun MessageInput(
                     val canSend = isEnabled
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(
                                 if (canSend) MaterialTheme.colorScheme.primary
@@ -2344,6 +2377,27 @@ private fun VoiceMessageBubble(
 private const val TAG_VIDEO_NOTE = "VideoNote"
 
 /**
+ * Применяет к [TextureView] матрицу **CenterCrop** для [mp]: видео масштабируется
+ * так, чтобы полностью (без искажений пропорций и без чёрных полос по бокам)
+ * заполнить круг 210 dp. `TextureView` (в отличие от `VideoView`/`SurfaceView`)
+ * применяет матрицу к собственному содержимому через [TextureView.setTransform],
+ * поэтому масштаб здесь реально работает.
+ */
+private fun applyCenterCrop(textureView: TextureView, mp: MediaPlayer) {
+    if (mp.videoWidth <= 0 || mp.videoHeight <= 0) return
+    val viewWidth = textureView.width.toFloat().coerceAtLeast(1f)
+    val viewHeight = textureView.height.toFloat().coerceAtLeast(1f)
+    val videoRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat().coerceAtLeast(1f)
+    val sx = (viewHeight * videoRatio) / viewWidth
+    val sy = (viewWidth / videoRatio) / viewHeight
+    val scale = maxOf(sx, sy)
+    val matrix = Matrix().apply {
+        setScale(scale, scale, viewWidth / 2f, viewHeight / 2f)
+    }
+    textureView.setTransform(matrix)
+}
+
+/**
  * Видеосообщение-кружочек: круглый плеер ([CircleShape], ~210.dp) без широких
  * полей пузыря. В левом нижнем углу — бейдж длительности, в правом нижнем —
  * полупрозрачная капсула времени/галочек. Тап — воспроизведение/пауза,
@@ -2469,61 +2523,104 @@ private fun VideoNoteBubble(
         // кнопку Play (и при ошибке — плашку «повторить»).
         val file = cachedFile?.takeIf { MediaUtils.isUsableMediaFile(it) }
         if (file != null) {
+            // TextureView + MediaPlayer: `VideoView` (SurfaceView) игнорирует
+            // scaleX/scaleY внутри AndroidView и оставляет чёрные поля по бокам,
+            // а `TextureView` применяет матрицу CenterCrop к собственному
+            // содержимому — видео заполняет круг без полос.
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    VideoView(ctx).apply {
-                        setOnPreparedListener { mp ->
-                            mediaPlayer.value = mp
-                            mp.isLooping = true
-                            mp.setVolume(
-                                if (muted) 0f else 1f,
-                                if (muted) 0f else 1f
-                            )
-                            // До нажатия Play показываем ПЕРВЫЙ КАДР (превью) через
-                            // seekTo(1) — чтобы кружочек не оставался чёрным квадратом.
-                            runCatching { mp.seekTo(1) }
-                            isPlaying = false
-                            // CenterCrop: масштабируем видео, чтобы оно заполняло круг
-                            // без чёрных полос по бокам. Масштаб применяем после раскладки
-                            // View (post), т.к. в onPrepared width/height могут быть 0.
-                            post {
-                                val vw = width.toFloat().coerceAtLeast(1f)
-                                val vh = height.toFloat().coerceAtLeast(1f)
-                                val videoRatio = if (mp.videoHeight > 0) {
-                                    mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
-                                } else {
-                                    1f
+                    val textureView = TextureView(ctx)
+                    textureView.surfaceTextureListener =
+                        object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                Log.d(
+                                    TAG_VIDEO_NOTE,
+                                    "onSurfaceTextureAvailable: ${width}x$height ${file.name}"
+                                )
+                                val mp = MediaPlayer()
+                                try {
+                                    mp.setDataSource(file.absolutePath)
+                                    mp.setSurface(Surface(surface))
+                                    mp.isLooping = true
+                                    mp.setVolume(
+                                        if (muted) 0f else 1f,
+                                        if (muted) 0f else 1f
+                                    )
+                                    // CenterCrop считаем и при узнавании размеров видео,
+                                    // и по готовности плеера — сработает первый валидный.
+                                    mp.setOnVideoSizeChangedListener { player, _, _ ->
+                                        applyCenterCrop(textureView, player)
+                                    }
+                                    mp.setOnPreparedListener { player ->
+                                        applyCenterCrop(textureView, player)
+                                        // До нажатия Play показываем ПЕРВЫЙ КАДР (превью):
+                                        // start()+seekTo(1)+pause() рисует кадр, поэтому
+                                        // кружочек не остаётся чёрным до тапа.
+                                        runCatching {
+                                            player.start()
+                                            player.seekTo(1)
+                                            player.pause()
+                                        }
+                                        isPlaying = false
+                                        Log.d(
+                                            TAG_VIDEO_NOTE,
+                                            "onPrepared: первый кадр превью ${file.name} " +
+                                                "(${file.length()} байт)"
+                                        )
+                                    }
+                                    // Ошибка кодека/потока/битого файла: перехватываем
+                                    // (return true), убираем повреждённый кэш и показываем
+                                    // «Не удалось загрузить».
+                                    mp.setOnErrorListener { _, what, extra ->
+                                        Log.w(
+                                            TAG_VIDEO_NOTE,
+                                            "onError: what=$what extra=$extra — сбрасываю плеер и кэш"
+                                        )
+                                        isPlaying = false
+                                        runCatching { mediaPlayer.value?.release() }
+                                        mediaPlayer.value = null
+                                        cachedFile?.let { f -> runCatching { f.delete() } }
+                                        cachedFile = null
+                                        loadFailed = true
+                                        true
+                                    }
+                                    mp.prepareAsync()
+                                    mediaPlayer.value = mp
+                                } catch (e: Exception) {
+                                    Log.e(TAG_VIDEO_NOTE, "не удалось подготовить MediaPlayer", e)
+                                    runCatching { mp.release() }
+                                    mediaPlayer.value = null
+                                    loadFailed = true
                                 }
-                                val scaleXc = (vh * videoRatio) / vw
-                                val scaleYc = (vw / videoRatio) / vh
-                                val s = maxOf(scaleXc, scaleYc).coerceAtLeast(1f)
-                                scaleX = s
-                                scaleY = s
                             }
-                            Log.d(
-                                TAG_VIDEO_NOTE,
-                                "onPrepared: первый кадр превью ${file.name} (${file.length()} байт)"
-                            )
+
+                            override fun onSurfaceTextureSizeChanged(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                mediaPlayer.value?.let { applyCenterCrop(textureView, it) }
+                            }
+
+                            override fun onSurfaceTextureDestroyed(
+                                surface: SurfaceTexture
+                            ): Boolean {
+                                // Освобождаем плеер вместе с поверхностью, иначе после
+                                // пересоздания кружка останутся «висячие» ресурсы.
+                                runCatching { mediaPlayer.value?.release() }
+                                mediaPlayer.value = null
+                                isPlaying = false
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
                         }
-                        // Ошибка кодека/потока/битого файла: перехватываем (return
-                        // true), чтобы система не роняла приложение; убираем
-                        // повреждённый кэш и показываем «Не удалось загрузить».
-                        setOnErrorListener { _, what, extra ->
-                            Log.w(
-                                TAG_VIDEO_NOTE,
-                                "onError: what=$what extra=$extra — сбрасываю плеер и кэш"
-                            )
-                            isPlaying = false
-                            runCatching { mediaPlayer.value?.release() }
-                            mediaPlayer.value = null
-                            cachedFile?.let { f -> runCatching { f.delete() } }
-                            cachedFile = null
-                            loadFailed = true
-                            true
-                        }
-                        setVideoPath(file.absolutePath)
-                    }
+                    textureView
                 }
             )
         } else {
@@ -2590,7 +2687,7 @@ private fun VideoNoteBubble(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Длительность ролика — контрастная тёмная капсула.
+        // Длительность ролика — мягкая полупрозрачная капсула (как в Telegram).
         Text(
             text = MediaUtils.formatDuration(message.durationSec),
             style = MaterialTheme.typography.labelSmall,
@@ -2598,15 +2695,15 @@ private fun VideoNoteBubble(
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color.Black.copy(alpha = 0.72f))
+                .background(Color.Black.copy(alpha = 0.28f))
                 .padding(horizontal = 7.dp, vertical = 2.dp)
         )
-        // Время сообщения и галочки прочтения — такая же капсула.
+        // Время сообщения и галочки прочтения — такая же мягкая капсула.
         MessageMetaCapsule(
             timeText = timeText,
             isSentByMe = message.isSentByMe,
             isRead = message.isRead,
-            backgroundAlpha = 0.72f
+            backgroundAlpha = 0.28f
         )
     }
     }   // <- закрывается Column
@@ -2648,16 +2745,16 @@ private fun RecordButton(
         label = "pulse"
     )
 
-    // Компактная кнопка в обычном состоянии (40.dp) и увеличенная (68.dp) с
-    // ореолом — ТОЛЬКО во время активной записи голосового. Переход плавный,
-    // поэтому после завершения/отмены записи кнопка возвращается к 40.dp.
+    // Компактная кнопка в обычном состоянии (36.dp — ровный зазор 4.dp внутри
+    // капсулы 44.dp) и увеличенная (68.dp) с ореолом — ТОЛЬКО во время активной
+    // записи голосового. Переход плавный, поэтому после записи кнопка возвращается.
     val circleSize by animateDpAsState(
-        targetValue = if (isRecording) 68.dp else 40.dp,
+        targetValue = if (isRecording) 68.dp else 36.dp,
         animationSpec = tween(180),
         label = "recordCircle"
     )
     val boxSize by animateDpAsState(
-        targetValue = if (isRecording) 86.dp else 40.dp,
+        targetValue = if (isRecording) 86.dp else 36.dp,
         animationSpec = tween(180),
         label = "recordBox"
     )

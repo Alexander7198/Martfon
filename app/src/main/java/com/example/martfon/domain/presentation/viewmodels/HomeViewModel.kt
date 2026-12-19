@@ -1,10 +1,13 @@
 package com.example.martfon.domain.presentation.viewmodels
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.martfon.data.local.DeviceContact
 import com.example.martfon.data.local.DeviceContacts
+import com.example.martfon.data.local.LocalCache
+import com.example.martfon.data.local.UserPreferences
 import com.example.martfon.data.network.dto.ChatDto
 import com.example.martfon.data.network.dto.DirectChatRequest
 import com.example.martfon.data.network.dto.UserDto
@@ -15,10 +18,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Locale
+
+/** Результат сетевой загрузки списка чатов (`GET /api/chats`). */
+private sealed interface ChatsFetch {
+    /** Успех: список чатов (может быть пустым). */
+    data class Ok(val chats: List<ChatPreview>) : ChatsFetch
+
+    /** Нет сети / сервер недоступен (исключение или HTTP ≥ 500) — офлайн-режим. */
+    data object Offline : ChatsFetch
+
+    /** Сервер ответил HTTP 4xx — это не «офлайн», данные просто не трогаем. */
+    data object Rejected : ChatsFetch
+}
 
 /**
  * Состояние главного экрана: список диалогов, поиск по ним и список
@@ -41,6 +57,13 @@ class HomeViewModel : ViewModel() {
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    /**
+     * Сеть недоступна, но на экране остаются сохранённые из Room данные.
+     * Управляет ненавязчивой плашкой «Нет подключения».
+     */
+    private val _isOffline = MutableStateFlow(false)
+    val isOffline: StateFlow<Boolean> = _isOffline.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -70,6 +93,13 @@ class HomeViewModel : ViewModel() {
     private var allServerUsers: List<UserDto> = emptyList()
 
     fun setAuthToken(token: String) {
+        // Смена аккаунта (⇄): список чатов принадлежит конкретному пользователю,
+        // поэтому очищаем прежний список — новый подтянется из кэша Room/сервера.
+        if (token != authToken) {
+            _chats.value = emptyList()
+            _isLoading.value = false
+            _isOffline.value = false
+        }
         authToken = token
     }
 
@@ -92,11 +122,70 @@ class HomeViewModel : ViewModel() {
      * обновлялся после возврата из переписки.
      */
     fun refreshChats() {
-        val token = authToken ?: return
+        // Спиннер ставим синхронно (до чтения кэша) и ТОЛЬКО если показывать
+        // нечего: при наличии кэша/прошлых данных список не мигает спиннером, а
+        // на первом запуске нет вспышки «пустого экрана».
+        if (_chats.value.isEmpty()) _isLoading.value = true
         viewModelScope.launch {
-            _isLoading.value = true
-            _chats.value = fetchChats(token)
+            val cache = LocalCache.repository
+            // Действующий владелец кэша (firebase_uid). Если токен ещё не задан —
+            // берём его из сохранённых настроек пользователя.
+            val owner = ownerUid()
+
+            // 1) Cache-First: сразу читаем Room (работает и без интернета).
+            if (_chats.value.isEmpty() && cache != null && owner != null) {
+                val cached = cache.getChats(owner)
+                Log.d("RoomCache", "refreshChats: cache(owner='$owner') -> ${cached.size}")
+                if (cached.isNotEmpty()) {
+                    _chats.value = cached
+                    _isLoading.value = false
+                }
+            }
+
+            if (owner == null) {
+                // Некуда читать/писать кэш и нечего синхронизировать.
+                _isLoading.value = false
+                return@launch
+            }
+
+            // 2) Фоновая синхронизация с сервером. При сетевой ошибке (нет
+            //    интернета) уже показанный из Room список НЕ очищается — только
+            //    включаем плашку «Нет подключения».
+            when (val result = fetchChats(owner)) {
+                is ChatsFetch.Ok -> {
+                    _chats.value = result.chats
+                    cache?.replaceChats(owner, result.chats)
+                    _isOffline.value = false
+                }
+                ChatsFetch.Offline -> {
+                    Log.e(
+                        "RoomCache",
+                        "refreshChats: нет сети — оставляем кэш (${_chats.value.size})"
+                    )
+                    _isOffline.value = true
+                }
+                ChatsFetch.Rejected -> {
+                    // HTTP 4xx: сервер доступен, это не офлайн — данные не трогаем.
+                    _isOffline.value = false
+                }
+            }
             _isLoading.value = false
+        }
+    }
+
+    /**
+     * Действующий ownerUid (firebase_uid пользователя): текущий токен, либо —
+     * если он ещё не задан — значение из сохранённых настроек (`UserPreferences`).
+     * Возвращает `null`, только если нет ни токена, ни сохранённых настроек.
+     */
+    private suspend fun ownerUid(): String? {
+        authToken?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        val ctx = LocalCache.context ?: return null
+        return try {
+            UserPreferences(ctx).authToken.first()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            // Настройки недоступны — работаем без кэша, не роняем синхронизацию.
+            null
         }
     }
 
@@ -214,7 +303,10 @@ class HomeViewModel : ViewModel() {
                 val chatId = dto?.id
                 if (response.isSuccessful && !chatId.isNullOrBlank()) {
                     // Обновляем список чатов, чтобы диалог появился сразу.
-                    _chats.value = fetchChats(token)
+                    (fetchChats(token) as? ChatsFetch.Ok)?.chats?.let { fresh ->
+                        _chats.value = fresh
+                        LocalCache.repository?.replaceChats(token, fresh)
+                    }
                     onResolved(chatId, targetTitle, targetUserId)
                 }
             } catch (_: Exception) {
@@ -247,7 +339,10 @@ class HomeViewModel : ViewModel() {
                 val chatId = dto?.id
                 if (response.isSuccessful && !chatId.isNullOrBlank()) {
                     // Обновляем список чатов, чтобы группа появилась сразу.
-                    _chats.value = fetchChats(token)
+                    (fetchChats(token) as? ChatsFetch.Ok)?.chats?.let { fresh ->
+                        _chats.value = fresh
+                        LocalCache.repository?.replaceChats(token, fresh)
+                    }
                     onResolved(chatId, title)
                 } else {
                     _peopleError.value = "Не удалось создать группу (${response.code()})"
@@ -266,6 +361,8 @@ class HomeViewModel : ViewModel() {
                 val response = apiService.deleteChat("Bearer $token", chatId)
                 if (response.isSuccessful) {
                     _chats.value = _chats.value.filterNot { it.id == chatId }
+                    // Чистим и локальный кэш (чат + его сообщения).
+                    LocalCache.repository?.deleteChat(token, chatId)
                 }
             } catch (_: Exception) {
                 // При ошибке оставляем чат в списке.
@@ -273,18 +370,25 @@ class HomeViewModel : ViewModel() {
         }
     }
 
-    /** Получить список чатов с бэкенда. При ошибке сети возвращает пустой список. */
-    private suspend fun fetchChats(token: String): List<ChatPreview> {
+    private suspend fun fetchChats(token: String): ChatsFetch {
         return try {
             val response = apiService.getChats("Bearer $token")
-            if (response.isSuccessful) {
-                response.body().orEmpty().mapNotNull { it.toPreview() }
-            } else {
-                emptyList()
+            when {
+                response.isSuccessful ->
+                    ChatsFetch.Ok(response.body().orEmpty().mapNotNull { it.toPreview() })
+                response.code() >= 500 -> {
+                    Log.e("RoomCache", "GET /api/chats → HTTP ${response.code()} (офлайн)")
+                    ChatsFetch.Offline
+                }
+                else -> {
+                    Log.e("RoomCache", "GET /api/chats → HTTP ${response.code()}")
+                    ChatsFetch.Rejected
+                }
             }
-        } catch (_: Exception) {
-            // Нет сервера/сети — пустой список (UI покажет пустой экран).
-            emptyList()
+        } catch (e: Exception) {
+            // IOException / UnknownHostException / ConnectException / таймаут.
+            Log.e("RoomCache", "GET /api/chats failed: ${e.message}", e)
+            ChatsFetch.Offline
         }
     }
 

@@ -7,6 +7,7 @@ import com.example.martfon.data.network.dto.DirectChatRequest
 import com.example.martfon.data.network.dto.UpdateChatRequest
 import com.example.martfon.data.network.dto.AddParticipantRequest
 import com.example.martfon.data.network.dto.AvatarResponse
+import com.example.martfon.data.network.dto.ProfileUpdateRequest
 import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.data.network.dto.LoginRequest
 import com.example.martfon.data.network.dto.LoginResponse
@@ -91,6 +92,38 @@ interface MessageApi {
         @Header("Authorization") token: String,
         @Query("search") search: String? = null
     ): Response<List<UserDto>>
+
+    /** Профиль текущего пользователя: GET /api/users/me. */
+    @GET("api/users/me")
+    suspend fun getMyProfile(
+        @Header("Authorization") token: String
+    ): Response<UserDto>
+
+    /**
+     * Публичный профиль другого пользователя: `GET /api/users/<userId>`.
+     * `userId` — `firebase_uid` (или `id`). В ответе — поля профиля плюс
+     * `common_groups` (общие групповые чаты).
+     */
+    @GET("api/users/{userId}")
+    suspend fun getUserProfile(
+        @Header("Authorization") token: String,
+        @Path("userId") userId: String
+    ): Response<UserDto>
+
+    /** Обновление имени и «О себе»: PATCH /api/users/me. */
+    @PATCH("api/users/me")
+    suspend fun updateMyProfile(
+        @Header("Authorization") token: String,
+        @Body body: ProfileUpdateRequest
+    ): Response<UserDto>
+
+    /** Загрузка личного аватара: POST /api/users/me/avatar (multipart, поле `file`). */
+    @Multipart
+    @POST("api/users/me/avatar")
+    suspend fun uploadMyAvatar(
+        @Header("Authorization") token: String,
+        @Part file: MultipartBody.Part
+    ): Response<UserDto>
 
     // ===========================================
     // СТАТУС ПОЛЬЗОВАТЕЛЯ (НОВОЕ!)

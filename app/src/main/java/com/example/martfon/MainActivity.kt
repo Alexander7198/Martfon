@@ -1,8 +1,11 @@
 package com.example.martfon
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,8 +40,31 @@ private data class OpenChat(
 
 class MainActivity : ComponentActivity() {
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Полностью прозрачные системные панели: контент и обои чата рисуются от
+        // самого края экрана — под статус-баром и под кнопками навигации.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
+        // Принудительно прозрачные системные панели (без белых полос сверху/снизу).
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        // На Android 10+ убираем принудительную системную подложку под обоими барами,
+        // иначе система рисует светлую/белую полосу поверх обоев чата.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
 
         setContent {
             MartfonTheme {
@@ -46,6 +72,12 @@ class MainActivity : ComponentActivity() {
                 var currentUser by remember { mutableStateOf<TestUser?>(null) }
                 var otherUser by remember { mutableStateOf<TestUser?>(null) }
                 var openedChat by remember { mutableStateOf<OpenChat?>(null) }
+                // Запрос «вернуться на главный экран и открыть вкладку Профиль»
+                // (тап по себе в групповом чате).
+                var openOwnProfileRequest by remember { mutableStateOf(false) }
+                // Аватар текущего пользователя: обновляется из профиля (Этап 3),
+                // сбрасывается при смене пользователя/выходе.
+                var currentUserAvatarUrl by remember { mutableStateOf<String?>(null) }
                 // Для открытия личного чата с участником группы (сетевой вызов).
                 val scope = rememberCoroutineScope()
 
@@ -94,6 +126,7 @@ class MainActivity : ComponentActivity() {
                             currentUser = selected
                             otherUser = testUsers.first { it.uid != selected.uid }
                             openedChat = null
+                            currentUserAvatarUrl = null
                         }
                     )
 
@@ -134,6 +167,16 @@ class MainActivity : ComponentActivity() {
                                     // Нет сети — просто закрываем шторку.
                                 }
                             }
+                        },
+                        onOpenChat = { newChatId, newTitle, newIsGroup ->
+                            // Переход в другой чат (например, общая группа из профиля).
+                            openedChat = OpenChat(newChatId, newTitle, null, newIsGroup)
+                        },
+                        onOpenOwnProfile = {
+                            // Тап по себе: вернуться на главный экран и открыть
+                            // вкладку «Профиль».
+                            openedChat = null
+                            openOwnProfileRequest = true
                         }
                     )
 
@@ -141,6 +184,18 @@ class MainActivity : ComponentActivity() {
                     else -> HomeScreen(
                         currentUserName = user.displayName,
                         firebaseToken = user.uid,
+                        currentUserAvatarUrl = currentUserAvatarUrl,
+                        // Одноразовый запрос открыть вкладку «Профиль» (тап по себе в чате).
+                        openProfileTab = openOwnProfileRequest,
+                        onProfileTabConsumed = { openOwnProfileRequest = false },
+                        // Смена имени/аватара в профиле → обновляем текущего пользователя
+                        // и его аватар (имя/фото сразу видны и в списке чатов).
+                        onProfileUpdated = { name, avatar ->
+                            if (!name.isNullOrBlank()) {
+                                currentUser = currentUser?.copy(displayName = name)
+                            }
+                            currentUserAvatarUrl = avatar
+                        },
                         onOpenChat = { chatId, title, otherUserId, isGroup ->
                             openedChat = OpenChat(chatId, title, otherUserId, isGroup)
                         },
@@ -148,6 +203,7 @@ class MainActivity : ComponentActivity() {
                             currentUser = null
                             otherUser = null
                             openedChat = null
+                            currentUserAvatarUrl = null
                         }
                     )
                 }
