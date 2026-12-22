@@ -184,8 +184,8 @@ class HomeViewModel : ViewModel() {
 
     /**
      * Действующий ownerUid (firebase_uid пользователя): текущий токен, либо —
-     * если он ещё не задан — значение из сохранённых настроек (`UserPreferences`).
-     * Возвращает `null`, только если нет ни токена, ни сохранённых настроек.
+     * если он ещё не задан — значение из защищённого хранилища (`TokenStorage`).
+     * Возвращает `null`, только если нет ни токена, ни сохранённого uid.
      */
     private suspend fun ownerUid(): String? {
         JwtUtils.uid(authToken)?.let { return it }

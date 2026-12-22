@@ -32,8 +32,20 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Локальная разработка: адрес компьютера в локальной сети
+            // (телефон подключается к бэкенду по http://192.168.43.174:8080).
+            buildConfigField("String", "API_BASE_URL", "\"http://192.168.43.174:8080\"")
+        }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true      // R8: обфускация + удаление неиспользуемого кода
+            isShrinkResources = true    // удаление неиспользуемых ресурсов
+            // Прод-адрес по умолчанию — https://api.martfon.ru. Переопределяется
+            // без правки кода через параметр сборки:
+            //   .\gradlew.bat assembleRelease -PAPI_BASE_URL=https://staging.martfon.ru
+            val apiBaseUrl = (project.findProperty("API_BASE_URL") as String?)
+                ?: "https://api.martfon.ru"
+            buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -54,6 +66,9 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig нужен для генерации поля API_BASE_URL (адрес бэкенда,
+        // свой для debug/release — см. buildTypes ниже и ApiConfig.kt).
+        buildConfig = true
     }
 }
 
