@@ -11,24 +11,21 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.example.martfon.data.local.SavedAccount
+import com.example.martfon.data.local.TokenStorage
+import com.example.martfon.data.network.SessionEvents
+import com.example.martfon.data.network.dto.DirectChatRequest
+import com.example.martfon.data.network.retrofit.RetrofitInstance
+import com.example.martfon.domain.presentation.screens.AuthScreen
 import com.example.martfon.domain.presentation.screens.ChatScreen
 import com.example.martfon.domain.presentation.screens.HomeScreen
 import com.example.martfon.ui.theme.MartfonTheme
-import androidx.compose.foundation.clickable
-import com.example.martfon.data.network.dto.DirectChatRequest
-import com.example.martfon.data.network.retrofit.RetrofitInstance
 import kotlinx.coroutines.launch
 
 
-
-data class TestUser(
-    val uid: String,
-    val displayName: String,
-    val phoneNumber: String = "",
-    val status: String = "online"
-)
 
 /** Открытый диалог (id чата + заголовок + собеседник для перехода из списка). */
 private data class OpenChat(
@@ -68,201 +65,240 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MartfonTheme {
-                // Состояния навигации
-                var currentUser by remember { mutableStateOf<TestUser?>(null) }
-                var otherUser by remember { mutableStateOf<TestUser?>(null) }
-                var openedChat by remember { mutableStateOf<OpenChat?>(null) }
-                // Запрос «вернуться на главный экран и открыть вкладку Профиль»
-                // (тап по себе в групповом чате).
-                var openOwnProfileRequest by remember { mutableStateOf(false) }
-                // Аватар текущего пользователя: обновляется из профиля (Этап 3),
-                // сбрасывается при смене пользователя/выходе.
-                var currentUserAvatarUrl by remember { mutableStateOf<String?>(null) }
-                // Для открытия личного чата с участником группы (сетевой вызов).
-                val scope = rememberCoroutineScope()
-
-                // Список тестовых пользователей
-                val testUsers = listOf(
-                    TestUser(
-                        uid = "test_user_123",
-                        displayName = "User_123",
-                        phoneNumber = "+79991234567",
-                        status = "online"
-                    ),
-                    TestUser(
-                        uid = "user_89892488093",
-                        displayName = "User_8093",
-                        phoneNumber = "+89892488093",
-                        status = "online"
-                    ),
-                    TestUser(
-                        uid = "test_user_456",
-                        displayName = "User_456",
-                        phoneNumber = "+79991234561",
-                        status = "online"
-                    ),
-                    TestUser(
-                        uid = "test_user_789",
-                        displayName = "User_789",
-                        phoneNumber = "+79991234562",
-                        status = "online"
-                    ),
-                    TestUser(
-                        uid = "test_user_001",
-                        displayName = "User_001",
-                        phoneNumber = "+79991234563",
-                        status = "online"
-                    )
-                )
-
-                val user = currentUser
-                val chat = openedChat
-
-                when {
-                    // 1) Экран выбора тестового пользователя
-                    user == null -> UserSelectionScreen(
-                        users = testUsers,
-                        onSelect = { selected ->
-                            currentUser = selected
-                            otherUser = testUsers.first { it.uid != selected.uid }
-                            openedChat = null
-                            currentUserAvatarUrl = null
-                        }
-                    )
-
-                    // 2) Конкретный диалог (нижняя капсула скрыта)
-                    chat != null -> ChatScreen(
-                        chatId = chat.id,
-                        firebaseToken = user.uid,
-                        otherUserId = chat.otherUserId ?: otherUser?.uid ?: user.uid,
-                        chatTitle = chat.title,
-                        isGroup = chat.isGroup,
-                        onBack = { openedChat = null },
-                        onLogout = {
-                            currentUser = null
-                            otherUser = null
-                            openedChat = null
-                        },
-                        onSwitchUser = { newUid ->
-                            // Переключаемся на выбранного участника чата: он становится
-                            // текущим пользователем, а его uid — токеном авторизации.
-                            // ChatScreen перезагрузит сообщения и заголовок при смене токена.
-                            val target = testUsers.firstOrNull { it.uid == newUid }
-                            currentUser = target ?: TestUser(uid = newUid, displayName = newUid)
-                        },
-                        onOpenDirectChat = { peerUid, peerTitle ->
-                            // Из шторки участников открываем личный чат с выбранным
-                            // пользователем (сервер вернёт существующий или создаст новый).
-                            scope.launch {
-                                try {
-                                    val resp = RetrofitInstance.messageApi.createDirectChat(
-                                        "Bearer ${user.uid}",
-                                        DirectChatRequest(peerUid)
-                                    )
-                                    val newChatId = resp.body()?.id
-                                    if (!newChatId.isNullOrBlank()) {
-                                        openedChat = OpenChat(newChatId, peerTitle, peerUid, false)
-                                    }
-                                } catch (_: Exception) {
-                                    // Нет сети — просто закрываем шторку.
-                                }
-                            }
-                        },
-                        onOpenChat = { newChatId, newTitle, newIsGroup ->
-                            // Переход в другой чат (например, общая группа из профиля).
-                            openedChat = OpenChat(newChatId, newTitle, null, newIsGroup)
-                        },
-                        onOpenOwnProfile = {
-                            // Тап по себе: вернуться на главный экран и открыть
-                            // вкладку «Профиль».
-                            openedChat = null
-                            openOwnProfileRequest = true
-                        }
-                    )
-
-                    // 3) Главный экран с плавающей нижней капсулой
-                    else -> HomeScreen(
-                        currentUserName = user.displayName,
-                        firebaseToken = user.uid,
-                        currentUserAvatarUrl = currentUserAvatarUrl,
-                        // Одноразовый запрос открыть вкладку «Профиль» (тап по себе в чате).
-                        openProfileTab = openOwnProfileRequest,
-                        onProfileTabConsumed = { openOwnProfileRequest = false },
-                        // Смена имени/аватара в профиле → обновляем текущего пользователя
-                        // и его аватар (имя/фото сразу видны и в списке чатов).
-                        onProfileUpdated = { name, avatar ->
-                            if (!name.isNullOrBlank()) {
-                                currentUser = currentUser?.copy(displayName = name)
-                            }
-                            currentUserAvatarUrl = avatar
-                        },
-                        onOpenChat = { chatId, title, otherUserId, isGroup ->
-                            openedChat = OpenChat(chatId, title, otherUserId, isGroup)
-                        },
-                        onLogout = {
-                            currentUser = null
-                            otherUser = null
-                            openedChat = null
-                            currentUserAvatarUrl = null
-                        }
-                    )
-                }
+                AppRoot()
             }
         }
     }
 }
 
+/** Результат проверки сохранённого JWT при старте приложения. */
+private sealed interface SessionCheck {
+    /** Токен валиден: сервер вернул профиль пользователя. */
+    data class Valid(val name: String?, val avatarUrl: String?, val uid: String?) : SessionCheck
+    /** Сервер вернул 401 — сессия отозвана/заблокирована (токен надо очистить). */
+    data object Unauthorized : SessionCheck
+    /** Сервер недоступен — работаем офлайн с сохранённой сессией. */
+    data object Offline : SessionCheck
+}
 
+/** Проверяет сохранённый токен вызовом `GET /api/users/me`. */
+private suspend fun validateSession(token: String): SessionCheck {
+    return try {
+        val resp = RetrofitInstance.messageApi.getMyProfile("Bearer $token")
+        when {
+            resp.isSuccessful -> {
+                val u = resp.body()
+                SessionCheck.Valid(u?.displayName, u?.avatarUrl, u?.firebaseUid)
+            }
+            resp.code() == 401 -> SessionCheck.Unauthorized
+            else -> SessionCheck.Offline
+        }
+    } catch (_: Exception) {
+        SessionCheck.Offline
+    }
+}
+
+/**
+ * Корень приложения: проверяет сохранённую сессию (JWT из [TokenStorage]) и
+ * показывает экран входа [AuthScreen] либо главный экран [HomeScreen].
+ */
 @Composable
-private fun UserSelectionScreen(
-    users: List<TestUser>,
-    onSelect: (TestUser) -> Unit
-) {
+private fun AppRoot() {
+    val context = LocalContext.current
+    val tokenStorage = remember(context) { TokenStorage.get(context) }
+
+    var checkingSession by remember { mutableStateOf(true) }
+    var authToken by remember { mutableStateOf<String?>(null) }
+    var currentUserName by remember { mutableStateOf("") }
+    var currentUserAvatarUrl by remember { mutableStateOf<String?>(null) }
+    var openedChat by remember { mutableStateOf<OpenChat?>(null) }
+    var openOwnProfileRequest by remember { mutableStateOf(false) }
+    // Режим добавления нового аккаунта (Step 5.3): поверх профиля открыт AuthScreen.
+    var addingAccount by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    // Применяет активный аккаунт из TokenStorage к состоянию экранов.
+    fun applyActiveAccount() {
+        val account = tokenStorage.activeAccount
+        if (account == null) {
+            authToken = null
+            currentUserName = ""
+            currentUserAvatarUrl = null
+        } else {
+            authToken = account.jwtToken
+            currentUserName = account.displayName ?: ""
+            currentUserAvatarUrl = account.avatarUrl
+        }
+        openedChat = null
+    }
+
+    // «Выйти»: удаляет ТОЛЬКО текущий аккаунт. Если остались другие —
+    // мгновенно переключаемся на следующий, иначе открывается экран входа.
+    fun handleLogout() {
+        val activeUid = tokenStorage.uid
+        if (activeUid != null) tokenStorage.removeAccount(activeUid) else tokenStorage.clear()
+        addingAccount = false
+        openOwnProfileRequest = false
+        applyActiveAccount()
+    }
+
+    // 401 для активного аккаунта (сессия отозвана/заблокирована): удаляем только
+    // этот невалидный аккаунт, переключаясь на оставшийся валидный (или на вход).
+    fun handleUnauthorized(invalidToken: String) {
+        val active = tokenStorage.activeAccount
+        // Игнорируем «устаревшие» события: реагируем, только если 401 прилетел
+        // именно по токену текущего активного аккаунта.
+        if (active != null && active.jwtToken != invalidToken) return
+        val uid = active?.uid
+        if (uid != null) tokenStorage.removeAccount(uid) else tokenStorage.clear()
+        applyActiveAccount()
+    }
+
+    // При старте валидируем сохранённый JWT активного аккаунта: нет токена или
+    // 401 → этот аккаунт удаляется (переключаемся на другой/на экран входа).
+    LaunchedEffect(Unit) {
+        val saved = tokenStorage.token
+        if (saved.isNullOrBlank()) {
+            authToken = null
+            checkingSession = false
+            return@LaunchedEffect
+        }
+        when (val check = validateSession(saved)) {
+            is SessionCheck.Valid -> {
+                val existing = tokenStorage.activeAccount
+                tokenStorage.saveAccount(
+                    SavedAccount(
+                        uid = check.uid ?: tokenStorage.uid ?: saved,
+                        jwtToken = saved,
+                        displayName = check.name ?: existing?.displayName,
+                        avatarUrl = check.avatarUrl ?: existing?.avatarUrl,
+                        identifier = existing?.identifier
+                    )
+                )
+                applyActiveAccount()
+            }
+            SessionCheck.Unauthorized -> handleUnauthorized(saved)
+            SessionCheck.Offline -> {
+                authToken = saved
+                currentUserName = tokenStorage.displayName ?: ""
+                currentUserAvatarUrl = tokenStorage.avatarUrl
+            }
+        }
+        checkingSession = false
+    }
+
+    // 401 во время работы приложения (любой защищённый запрос) → чистим аккаунт.
+    LaunchedEffect(Unit) {
+        SessionEvents.unauthorized.collect { invalidToken ->
+            handleUnauthorized(invalidToken)
+        }
+    }
+
+    val token = authToken
+    when {
+        // 1) Проверяем сохранённую сессию — короткий сплэш.
+        checkingSession -> SplashScreen()
+
+        // 2) Нет валидного токена — боевой экран входа (телефон/Email + код).
+        token == null -> AuthScreen(
+            onLoggedIn = { applyActiveAccount() }
+        )
+
+        // 3) Режим добавления нового аккаунта — экран входа поверх профиля.
+        addingAccount -> AuthScreen(
+            isAddingAccount = true,
+            onBack = { addingAccount = false },
+            onLoggedIn = {
+                addingAccount = false
+                applyActiveAccount()
+            }
+        )
+
+        else -> {
+            val chat = openedChat
+            if (chat != null) {
+                ChatScreen(
+                    chatId = chat.id,
+                    firebaseToken = token,
+                    otherUserId = chat.otherUserId.orEmpty(),
+                    chatTitle = chat.title,
+                    isGroup = chat.isGroup,
+                    onBack = { openedChat = null },
+                    onLogout = { handleLogout() },
+                    // Из шторки участников открываем личный чат с выбранным
+                    // пользователем (сервер вернёт существующий или создаст новый).
+                    onOpenDirectChat = { peerUid, peerTitle ->
+                        scope.launch {
+                            try {
+                                val resp = RetrofitInstance.messageApi.createDirectChat(
+                                    "Bearer $token",
+                                    DirectChatRequest(peerUid)
+                                )
+                                val newChatId = resp.body()?.id
+                                if (!newChatId.isNullOrBlank()) {
+                                    openedChat = OpenChat(newChatId, peerTitle, peerUid, false)
+                                }
+                            } catch (_: Exception) {
+                                // Нет сети — просто закрываем шторку.
+                            }
+                        }
+                    },
+                    // Переход в другой чат (например, общая группа из профиля).
+                    onOpenChat = { newChatId, newTitle, newIsGroup ->
+                        openedChat = OpenChat(newChatId, newTitle, null, newIsGroup)
+                    },
+                    // Тап по себе: вернуться на главный экран и открыть «Профиль».
+                    onOpenOwnProfile = {
+                        openedChat = null
+                        openOwnProfileRequest = true
+                    }
+                )
+            } else {
+                HomeScreen(
+                    currentUserName = currentUserName,
+                    firebaseToken = token,
+                    currentUserAvatarUrl = currentUserAvatarUrl,
+                    openProfileTab = openOwnProfileRequest,
+                    onProfileTabConsumed = { openOwnProfileRequest = false },
+                    // Смена имени/аватара в профиле → обновляем имя/фото в капсуле
+                    // и в защищённом хранилище сессии.
+                    onProfileUpdated = { name, avatar ->
+                        if (!name.isNullOrBlank()) currentUserName = name
+                        currentUserAvatarUrl = avatar
+                        tokenStorage.updateProfile(name ?: currentUserName, avatar)
+                    },
+                    onOpenChat = { chatId, title, otherUserId, isGroup ->
+                        openedChat = OpenChat(chatId, title, otherUserId, isGroup)
+                    },
+                    onLogout = { handleLogout() },
+                    // Мультиаккаунт (Step 5.3): переключение/добавление аккаунтов.
+                    onAccountSwitched = { applyActiveAccount() },
+                    onAddAccount = { addingAccount = true }
+                )
+            }
+        }
+    }
+}
+
+/** Сплэш на время проверки сохранённой сессии. */
+@Composable
+private fun SplashScreen() {
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                "Выберите пользователя",
-                style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.padding(bottom = 32.dp)
-            )
-
-            users.forEach { user ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                        .clickable { onSelect(user) },
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = user.displayName,
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = user.uid,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "Martfon",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.height(16.dp))
+                CircularProgressIndicator()
             }
         }
     }

@@ -66,6 +66,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.martfon.data.local.WallpaperPreferences
 import com.example.martfon.data.network.ApiConfig
+import com.example.martfon.data.network.JwtUtils
 import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.domain.model.Message
@@ -140,7 +141,6 @@ fun ChatScreen(
     firebaseToken: String,
     otherUserId: String,
     onLogout: () -> Unit,
-    onSwitchUser: (String) -> Unit,  // Колбэк смены аккаунта: передаём uid выбранного участника чата
     // Открыть личный чат с участником (из шторки «Участники»); null — действие недоступно.
     onOpenDirectChat: ((userId: String, title: String) -> Unit)? = null,
     onBack: (() -> Unit)? = null,  // Возврат на главный экран (если открыт из списка чатов)
@@ -207,7 +207,9 @@ fun ChatScreen(
             // Тап по участнику группы — открываем его профиль (себя — своя вкладка).
             onOpenUserProfile = { uid ->
                 showInfo = false
-                if (uid == firebaseToken) onOpenOwnProfile?.invoke()
+                // Сравниваем с реальным uid пользователя (он лежит в JWT `sub`),
+                // а не с токеном авторизации.
+                if (uid == JwtUtils.uid(firebaseToken)) onOpenOwnProfile?.invoke()
                 else profileUserId = uid
             }
         )
@@ -217,13 +219,11 @@ fun ChatScreen(
     val headerTitle by viewModel.headerTitle.collectAsState()
     val headerAvatarUrl by viewModel.headerAvatarUrl.collectAsState()
 
-    // Участники открытого чата — только для меню смены аккаунта по кнопке ⇄.
+    // Участники открытого чата (шторка «Участники» и счётчик «в сети»).
     val chatParticipants by viewModel.chatParticipants.collectAsState()
-    val participantsLoading by viewModel.participantsLoading.collectAsState()
 
     // Производные данные шапки относительно ТЕКУЩЕГО пользователя: собеседник
-    // личного чата и групповой признак с числом участников. После переключения
-    // аккаунта (⇄) пересчитываются и не «залипают» на прежнем пользователе.
+    // личного чата и групповой признак с числом участников.
     val derivedOtherUserId by viewModel.otherUserId.collectAsState()
     val headerIsGroup by viewModel.isGroupChat.collectAsState()
     val participantCount by viewModel.participantCount.collectAsState()
@@ -497,9 +497,6 @@ fun ChatScreen(
 
     var otherUserStatus by remember { mutableStateOf<UserDto?>(null) }
 
-    // Открыто меню переключения аккаунта (кнопка ⇄ в шапке).
-    var showParticipantMenu by remember { mutableStateOf(false) }
-
     // Открыта шторка со списком участников группы (клик по «N участников, M в сети»).
     var showParticipantsSheet by remember { mutableStateOf(false) }
 
@@ -507,7 +504,7 @@ fun ChatScreen(
         while (true) {
             if (groupChat) {
                 // Живой счётчик участников и «N в сети» — периодически обновляем
-                // детали чата (без индикатора загрузки на кнопке ⇄).
+                // детали чата тихо, без спиннера.
                 viewModel.loadChatHeader(showLoading = false)
             } else if (peerId.isNotBlank()) {
                 otherUserStatus = viewModel.getOtherUserStatus(peerId)
@@ -761,12 +758,6 @@ fun ChatScreen(
             // под названием чата (без отдельной плашки поверх сообщений).
             isOffline = offline,
             onParticipantsClick = { showParticipantsSheet = true },
-            participants = chatParticipants,
-            participantsLoading = participantsLoading,
-            currentUid = firebaseToken,
-            menuExpanded = showParticipantMenu,
-            onMenuExpandedChange = { showParticipantMenu = it },
-            onSwitchUser = onSwitchUser,
             onLogout = onLogout
         )
     }

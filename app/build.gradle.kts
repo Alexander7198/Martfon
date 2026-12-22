@@ -106,8 +106,12 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.2.1")
     implementation("com.google.android.material:material:1.12.0")
 
-    // DataStore для хранения токена
+    // DataStore (общие настройки пользователя)
     implementation("androidx.datastore:datastore-preferences:1.0.0")
+
+    // Защищённое хранилище JWT-токена (EncryptedSharedPreferences на базе
+    // Android Keystore — Step 5.2). 1.1.0-alpha06 даёт API MasterKey.
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     // CameraX — запись видеосообщений-кружочков (PreviewView + VideoCapture/Recorder).
     implementation("androidx.camera:camera-core:1.4.2")

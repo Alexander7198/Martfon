@@ -4,7 +4,8 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.martfon.data.local.LocalCache
-import com.example.martfon.data.local.UserPreferences
+import com.example.martfon.data.local.TokenStorage
+import com.example.martfon.data.network.JwtUtils
 import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.data.network.dto.StatusRequest
 import com.example.martfon.data.network.dto.UserDto
@@ -57,6 +58,9 @@ class ChatViewModel : ViewModel() {
 
     private var currentChatId: String = "1f57594a-eea1-4a7e-8ff7-258ac90366a8"
     private var authToken: String? = null
+
+    /** `firebase_uid` текущего пользователя (из JWT `sub`). Токен в шапке ≠ uid. */
+    private val currentUid: String? get() = JwtUtils.uid(authToken)
 
     private val _messages = MutableStateFlow<List<Message>>(emptyList())
     val messages: StateFlow<List<Message>> = _messages.asStateFlow()
@@ -163,7 +167,7 @@ class ChatViewModel : ViewModel() {
                             // пользователь, а не «залипший» старый собеседник.
                             val peer = participants.firstOrNull { p ->
                                 val uid = p.firebaseUid
-                                !uid.isNullOrBlank() && uid != authToken
+                                !uid.isNullOrBlank() && uid != currentUid
                             }
                             _otherUserId.value = peer?.firebaseUid
                             _headerTitle.value = peer?.displayName
@@ -327,12 +331,13 @@ class ChatViewModel : ViewModel() {
      * Возвращает `null`, только если нет ни токена, ни сохранённых настроек.
      */
     private suspend fun ownerUid(): String? {
-        authToken?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        JwtUtils.uid(authToken)?.let { return it }
         val ctx = LocalCache.context ?: return null
         return try {
-            UserPreferences(ctx).authToken.first()?.trim()?.takeIf { it.isNotBlank() }
+            // Резерв: uid из защищённого хранилища (если токен ещё не задан).
+            TokenStorage.get(ctx).uid?.trim()?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
-            // Настройки недоступны — работаем без кэша, не роняем синхронизацию.
+            // Хранилище недоступно — работаем без кэша, не роняем синхронизацию.
             null
         }
     }
@@ -373,7 +378,7 @@ class ChatViewModel : ViewModel() {
             val tempMessage = Message(
                 id = tempId,
                 text = text,
-                senderId = authToken ?: "me",
+                senderId = currentUid ?: "me",
                 timestamp = System.currentTimeMillis(),
                 isSentByMe = true
             )
@@ -626,7 +631,7 @@ class ChatViewModel : ViewModel() {
      * в try/catch — ошибки показываются в Snackbar, не роняя приложение.
      */
     fun toggleReaction(messageId: String, emoji: String) {
-        val uid = authToken ?: return
+        val uid = currentUid ?: authToken ?: return
         if (messageId.isBlank() || emoji.isBlank()) return
         // Оптимистичное локальное обновление реакции.
         _messages.value = _messages.value.map { m ->
@@ -663,7 +668,8 @@ class ChatViewModel : ViewModel() {
             // пользователем (его firebase_uid == токен), а не хардкод.
             // Системные сообщения не считаем «своими» (рисуются по центру).
             isSentByMe = !isSystem &&
-                this.sender_firebase_uid != null && this.sender_firebase_uid == authToken,
+                this.sender_firebase_uid != null &&
+                this.sender_firebase_uid == currentUid,
             isRead = this.is_read ?: false,
             isSystem = isSystem,
             senderName = this.sender_name,

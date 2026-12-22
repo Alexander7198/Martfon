@@ -1,7 +1,9 @@
 package com.example.martfon.data.network.retrofit
 
+import com.example.martfon.data.network.api.AuthApi
 import com.example.martfon.data.network.api.MessageApi
 import com.example.martfon.data.network.ApiConfig
+import com.example.martfon.data.network.SessionEvents
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
@@ -25,6 +27,19 @@ object RetrofitInstance {
             println("📤 Request: ${request.method} ${request.url}")
             chain.proceed(request)
         }
+        // 401 на защищённом запросе = отозванная/заблокированная сессия:
+        // сообщаем наверх (MainActivity), чтобы удалить только этот аккаунт.
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            val path = request.url.encodedPath
+            // 401 на публичных auth-эндпоинтах — часть флоу входа (не отзыв сессии).
+            if (response.code == 401 && !path.contains("/api/auth/")) {
+                val header = request.header("Authorization")
+                SessionEvents.notifyUnauthorized(header?.removePrefix("Bearer ")?.trim())
+            }
+            response
+        }
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -40,5 +55,10 @@ object RetrofitInstance {
 
     val messageApi: MessageApi by lazy {
         retrofit.create(MessageApi::class.java)
+    }
+
+    /** Боевая авторизация (код по телефону/Email, 2FA, сессии) — Step 5.1/5.2. */
+    val authApi: AuthApi by lazy {
+        retrofit.create(AuthApi::class.java)
     }
 }

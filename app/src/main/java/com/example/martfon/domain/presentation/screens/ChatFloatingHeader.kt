@@ -20,11 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -39,7 +34,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.martfon.data.network.dto.ParticipantDto
 import com.example.martfon.ui.theme.BrandPalette
 
 /**
@@ -68,8 +62,7 @@ private fun GlassPill(
  * Плавающая верхняя панель чата из трёх отдельных «парящих» капсул поверх обоев:
  *  - левый островок — круглая кнопка «Назад» (если есть куда возвращаться);
  *  - центральная капсула — аватар, название и строка статуса (клик по аватару/
- *    названию открывает информацию о чате, клик по статусу — список участников)
- *    и кнопка быстрого переключения аккаунта (⇄) с выпадающим меню;
+ *    названию открывает информацию о чате, клик по статусу — список участников);
  *  - правый островок — круглая кнопка выхода из чата/группы.
  *
  * Панель не перекрывает список: фон прозрачный, а сообщения при прокрутке уходят
@@ -92,12 +85,6 @@ fun FloatingChatHeader(
     // В центральной капсуле под названием чата выводится «Ожидание сети...».
     isOffline: Boolean = false,
     onParticipantsClick: () -> Unit,
-    participants: List<ParticipantDto>,
-    participantsLoading: Boolean,
-    currentUid: String,
-    menuExpanded: Boolean,
-    onMenuExpandedChange: (Boolean) -> Unit,
-    onSwitchUser: (String) -> Unit,
     onLogout: () -> Unit
 ) {
     Row(
@@ -230,81 +217,6 @@ fun FloatingChatHeader(
                                 color = BrandPalette.Muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-                // Кнопка быстрого переключения аккаунта ⇄ с выпадающим меню.
-                Box {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(
-                                enabled = !participantsLoading && participants.isNotEmpty(),
-                                onClick = { onMenuExpandedChange(true) }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (participantsLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.SwapHoriz,
-                                contentDescription = "Сменить аккаунт (участники чата)",
-                                tint = BrandPalette.IndigoDark,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { onMenuExpandedChange(false) }
-                    ) {
-                        participants.forEach { participant ->
-                            val uid = participant.firebaseUid
-                            val isCurrent = uid != null && uid == currentUid
-                            DropdownMenuItem(
-                                text = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (isCurrent) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = "Текущий пользователь",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                        }
-                                        Column {
-                                            Text(
-                                                text = participant.title,
-                                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isCurrent) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurface
-                                                }
-                                            )
-                                            if (participant.isAdmin) {
-                                                Text(
-                                                    text = "Админ",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = BrandPalette.Muted
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    onMenuExpandedChange(false)
-                                    if (uid != null && !isCurrent) {
-                                        onSwitchUser(uid)
-                                    }
-                                }
                             )
                         }
                     }

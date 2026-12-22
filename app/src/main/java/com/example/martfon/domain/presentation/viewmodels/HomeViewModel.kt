@@ -7,7 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.martfon.data.local.DeviceContact
 import com.example.martfon.data.local.DeviceContacts
 import com.example.martfon.data.local.LocalCache
-import com.example.martfon.data.local.UserPreferences
+import com.example.martfon.data.local.TokenStorage
+import com.example.martfon.data.network.JwtUtils
 import com.example.martfon.data.network.dto.ChatDto
 import com.example.martfon.data.network.dto.DirectChatRequest
 import com.example.martfon.data.network.dto.UserDto
@@ -93,12 +94,20 @@ class HomeViewModel : ViewModel() {
     private var allServerUsers: List<UserDto> = emptyList()
 
     fun setAuthToken(token: String) {
-        // Смена аккаунта (⇄): список чатов принадлежит конкретному пользователю,
-        // поэтому очищаем прежний список — новый подтянется из кэша Room/сервера.
+        // Смена аккаунта (Step 5.3): список чатов/людей/контактов принадлежит
+        // конкретному пользователю, поэтому полностью сбрасываем состояние —
+        // новые данные подтянутся из кэша Room/сервера для нового владельца.
         if (token != authToken) {
             _chats.value = emptyList()
             _isLoading.value = false
             _isOffline.value = false
+            _people.value = emptyList()
+            _isLoadingPeople.value = false
+            _peopleError.value = null
+            _contacts.value = emptyList()
+            _isLoadingContacts.value = false
+            _searchQuery.value = ""
+            _isSearchActive.value = false
         }
         authToken = token
     }
@@ -179,12 +188,13 @@ class HomeViewModel : ViewModel() {
      * Возвращает `null`, только если нет ни токена, ни сохранённых настроек.
      */
     private suspend fun ownerUid(): String? {
-        authToken?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        JwtUtils.uid(authToken)?.let { return it }
         val ctx = LocalCache.context ?: return null
         return try {
-            UserPreferences(ctx).authToken.first()?.trim()?.takeIf { it.isNotBlank() }
+            // Резерв: uid из защищённого хранилища (если токен ещё не задан).
+            TokenStorage.get(ctx).uid?.trim()?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
-            // Настройки недоступны — работаем без кэша, не роняем синхронизацию.
+            // Хранилище недоступно — работаем без кэша, не роняем синхронизацию.
             null
         }
     }

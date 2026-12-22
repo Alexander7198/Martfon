@@ -104,6 +104,9 @@ fun HomeScreen(
     onProfileTabConsumed: () -> Unit = {},
     // Смена имени/аватара в профиле: обновляем имя/фото в капсуле и сообщаем наверх.
     onProfileUpdated: (displayName: String?, avatarUrl: String?) -> Unit = { _, _ -> },
+    // Мультиаккаунт (Step 5.3): переключение на другой аккаунт и добавление нового.
+    onAccountSwitched: () -> Unit = {},
+    onAddAccount: () -> Unit = {},
     viewModel: HomeViewModel = viewModel()
 ) {
     // Токен + загрузка списка чатов. Эффект перезапускается при каждом
@@ -277,7 +280,9 @@ fun HomeScreen(
                     if (!name.isNullOrBlank()) profileName = name
                     profileAvatar = avatar
                     onProfileUpdated(name, avatar)
-                }
+                },
+                onAccountSwitched = onAccountSwitched,
+                onAddAccount = onAddAccount
             )
         }
 

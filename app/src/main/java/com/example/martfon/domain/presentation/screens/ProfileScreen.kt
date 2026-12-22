@@ -26,7 +26,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.martfon.data.local.SavedAccount
 import com.example.martfon.domain.presentation.viewmodels.ProfileViewModel
 import com.example.martfon.ui.theme.BrandPalette
 
@@ -74,6 +78,9 @@ fun ProfileScreen(
     fallbackAvatarUrl: String?,
     onLogout: () -> Unit,
     onProfileUpdated: (displayName: String?, avatarUrl: String?) -> Unit,
+    // Мультиаккаунт (Step 5.3): переключение на другой аккаунт и добавление нового.
+    onAccountSwitched: () -> Unit = {},
+    onAddAccount: () -> Unit = {},
     viewModel: ProfileViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -81,6 +88,7 @@ fun ProfileScreen(
     LaunchedEffect(firebaseToken) {
         viewModel.setAuthToken(firebaseToken)
         viewModel.refresh()
+        viewModel.refreshAccounts()
     }
 
     val profile by viewModel.profile.collectAsState()
@@ -88,6 +96,8 @@ fun ProfileScreen(
     val isUploading by viewModel.isUploading.collectAsState()
     val error by viewModel.error.collectAsState()
     val status by viewModel.status.collectAsState()
+    val accounts by viewModel.accounts.collectAsState()
+    val activeUid by viewModel.activeUid.collectAsState()
 
     val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackName
     val avatarUrl = profile?.avatarUrl ?: fallbackAvatarUrl
@@ -107,6 +117,16 @@ fun ProfileScreen(
     }
 
     var showEditDialog by remember { mutableStateOf(false) }
+
+    // Открыт экран «Устройства и безопасность» (сессии + облачный пароль 2FA).
+    var showSecurity by remember { mutableStateOf(false) }
+    if (showSecurity) {
+        SecurityScreen(
+            firebaseToken = firebaseToken,
+            onBack = { showSecurity = false }
+        )
+        return
+    }
 
     // Выбор изображения из галереи → сжатие и загрузка аватара.
     val pickAvatar = rememberLauncherForActivityResult(
@@ -214,6 +234,27 @@ fun ProfileScreen(
 
         Spacer(Modifier.height(20.dp))
 
+        // Карточка «Аккаунты» (Step 5.3): мгновенное переключение между
+        // сохранёнными на устройстве аккаунтами + добавление нового.
+        AccountsCard(
+            accounts = accounts,
+            activeUid = activeUid,
+            canAdd = accounts.size < viewModel.maxAccounts,
+            onSelect = { account ->
+                if (account.uid != activeUid && viewModel.switchAccount(account.uid)) {
+                    Toast.makeText(
+                        context,
+                        "Аккаунт переключён: " +
+                            (account.displayName ?: account.identifier ?: account.uid),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onAccountSwitched()
+                }
+            },
+            onAdd = onAddAccount
+        )
+        Spacer(Modifier.height(12.dp))
+
         // Блок «О себе».
         ProfileInfoCard(
             title = "О себе",
@@ -227,7 +268,8 @@ fun ProfileScreen(
         ProfileInfoCard(
             title = "Аккаунт",
             value = buildString {
-                append("ID: $firebaseToken")
+                // Показываем реальный `firebase_uid` (токен — это JWT, его не светим).
+                append("ID: ${profile?.firebaseUid ?: firebaseToken}")
                 val phone = profile?.phoneNumber
                 if (!phone.isNullOrBlank()) append("\nТелефон: $phone")
             },
@@ -235,10 +277,20 @@ fun ProfileScreen(
             onEdit = null
         )
 
+        Spacer(Modifier.height(12.dp))
+
+        // Раздел «Устройства и безопасность» (активные сессии + облачный пароль).
+        SecurityEntryCard(onClick = { showSecurity = true })
+
         Spacer(Modifier.height(24.dp))
 
         OutlinedButton(
-            onClick = onLogout,
+            onClick = {
+                // «Выйти»: удаляем ТОЛЬКО текущий аккаунт (TokenStorage.removeAccount
+                // в MainActivity). Если на устройстве есть другие аккаунты —
+                // мгновенно переключаемся на следующий, иначе открывается вход.
+                onLogout()
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp),
@@ -261,6 +313,152 @@ fun ProfileScreen(
                 viewModel.updateProfile(name, bio)
             }
         )
+    }
+}
+
+/** Пункт «Устройства и безопасность» — переход в раздел безопасности. */
+@Composable
+private fun SecurityEntryCard(onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = BrandPalette.Surface,
+        border = BorderStroke(1.dp, BrandPalette.Border)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Lock,
+                contentDescription = null,
+                tint = BrandPalette.Indigo,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Устройства и безопасность",
+                    color = BrandPalette.OnSurface,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "Сессии, облачный пароль (2FA)",
+                    color = BrandPalette.Muted,
+                    fontSize = 13.sp
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Карточка «Аккаунты» (Step 5.3): список сохранённых на устройстве аккаунтов с
+ * мгновенным переключением в один тап (как в Telegram) и кнопкой добавления
+ * нового (если сохранено меньше [TokenStorage.MAX_ACCOUNTS]).
+ */
+@Composable
+private fun AccountsCard(
+    accounts: List<SavedAccount>,
+    activeUid: String?,
+    canAdd: Boolean,
+    onSelect: (SavedAccount) -> Unit,
+    onAdd: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = BrandPalette.Surface,
+        border = BorderStroke(1.dp, BrandPalette.Border)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "Аккаунты",
+                color = BrandPalette.Muted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(8.dp))
+            accounts.forEach { account ->
+                val isActive = account.uid == activeUid
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelect(account) }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Avatar(
+                        title = account.displayName ?: account.identifier ?: "Аккаунт",
+                        imageUrl = account.avatarUrl,
+                        size = 40.dp
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = account.displayName?.takeIf { it.isNotBlank() }
+                                ?: "Без имени",
+                            color = BrandPalette.OnSurface,
+                            fontSize = 15.sp,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                        val subtitle = account.identifier ?: account.uid
+                        if (subtitle.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = subtitle,
+                                color = BrandPalette.Muted,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                    if (isActive) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = "Активный аккаунт",
+                            tint = BrandPalette.Indigo,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            if (canAdd) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onAdd)
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = null,
+                        tint = BrandPalette.Indigo,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "+ Добавить аккаунт",
+                        color = BrandPalette.Indigo,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
     }
 }
 

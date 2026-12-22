@@ -1,8 +1,11 @@
 package com.example.martfon.domain.presentation.viewmodels
 
+import android.app.Application
 import android.util.Log
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.martfon.data.local.SavedAccount
+import com.example.martfon.data.local.TokenStorage
 import com.example.martfon.data.network.dto.ProfileUpdateRequest
 import com.example.martfon.data.network.dto.UserDto
 import com.example.martfon.data.network.retrofit.RetrofitInstance
@@ -24,9 +27,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * Работает через бэкенд (`GET/PATCH /api/users/me`, `POST /api/users/me/avatar`).
  * Аватар перед отправкой сжимается в JPEG (≤512px) — как и аватар группы.
  */
-class ProfileViewModel : ViewModel() {
+class ProfileViewModel(app: Application) : AndroidViewModel(app) {
 
     private val api = RetrofitInstance.messageApi
+    private val tokenStorage = TokenStorage.get(app)
     private var token: String? = null
 
     private val _profile = MutableStateFlow<UserDto?>(null)
@@ -45,7 +49,36 @@ class ProfileViewModel : ViewModel() {
     private val _status = MutableStateFlow<String?>(null)
     val status: StateFlow<String?> = _status.asStateFlow()
 
+    // ===== Мультиаккаунт (Step 5.3) =====
+
+    private val _accounts = MutableStateFlow<List<SavedAccount>>(emptyList())
+    val accounts: StateFlow<List<SavedAccount>> = _accounts.asStateFlow()
+
+    private val _activeUid = MutableStateFlow<String?>(null)
+    val activeUid: StateFlow<String?> = _activeUid.asStateFlow()
+
+    /** Максимум сохранённых аккаунтов на устройстве (для кнопки «Добавить»). */
+    val maxAccounts: Int get() = TokenStorage.MAX_ACCOUNTS
+
+    /** Перечитывает список сохранённых аккаунтов и активный uid из TokenStorage. */
+    fun refreshAccounts() {
+        _accounts.value = tokenStorage.getSavedAccounts()
+        _activeUid.value = tokenStorage.activeUid
+    }
+
+    /** Мгновенно переключает активный аккаунт. `true`, если аккаунт найден. */
+    fun switchAccount(uid: String): Boolean {
+        val ok = tokenStorage.switchAccount(uid)
+        if (ok) {
+            _activeUid.value = tokenStorage.activeUid
+            _accounts.value = tokenStorage.getSavedAccounts()
+        }
+        return ok
+    }
+
     fun setAuthToken(authToken: String) {
+        // Смена аккаунта: не показываем данные прошлого пользователя.
+        if (authToken != token) _profile.value = null
         token = authToken
     }
 
